@@ -4524,7 +4524,9 @@ function showStartupError(msg){
 }
 
 const PDFJS_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+const PDFJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
 let usingRealWorker = false;
+let pdfWorkerCode = '';
 
 // Can this browser actually run a Worker from a blob? On a normal hosted page
 // the answer is yes, and parsing moves off the main thread so page turns stay
@@ -4549,8 +4551,17 @@ async function setupPdfEngine(){
   if(await blobWorkersWork()){
     try{
       const code = await (await fetch(PDFJS_WORKER_URL)).text();
+      pdfWorkerCode = code;
       pdfjsLib.GlobalWorkerOptions.workerSrc =
         URL.createObjectURL(new Blob([code], {type:'text/javascript'}));
+      /* pdf.worker.min.js, loaded above as a plain script for the fallback,
+         leaves globalThis.pdfjsWorker behind, and while that exists pdf.js
+         never starts a real worker: every parse and every scanned image was
+         decoded on the main thread, holding up taps for up to half a second
+         at a time on a big score. Put it aside so the worker is really used;
+         pdf.js still falls back by itself if the worker can't start. */
+      window.__pdfjsMainThreadWorker = globalThis.pdfjsWorker;
+      try{ delete globalThis.pdfjsWorker; delete globalThis['pdfjs-dist/build/pdf.worker']; }catch(e){}
       usingRealWorker = true;
       return true;
     }catch(e){ console.warn('Falling back to main-thread parsing:', e); }
@@ -4560,6 +4571,219 @@ async function setupPdfEngine(){
   pdfjsLib.GlobalWorkerOptions.workerSrc = '';
   usingRealWorker = false;
   return false;
+}
+
+/* =======================================================================
+   Page drawing thread
+
+   Even with parsing in a worker, pdf.js PAINTS on the main thread, and a
+   scanned page is one giant image: a 300 dpi fax-compressed page is a nine
+   megapixel mask that pdf.js expands and scales in a single step it can't
+   pause. On a 179-page score the background preparation did that every
+   second or two while the score sat on the stand, and a tap that landed
+   during one waited for it to finish: a quarter to half a second, at random.
+
+   So pages are drawn on a thread of their own. It runs its own copy of pdf.js
+   against an OffscreenCanvas, encodes the JPEG that gets saved, and hands back
+   a finished bitmap. The main thread only ever puts that bitmap on screen,
+   which takes a millisecond or two, so nothing it does can hold up a tap.
+   Where a browser can't do this (no OffscreenCanvas in workers), everything
+   carries on exactly as before on the main thread.
+   ======================================================================= */
+const RENDER_THREAD_SRC = `
+const docs = new Map(), tasks = new Map(), dead = new Set();
+let drawn = 0;
+const canvasFactory = {
+  create(w, h){ const c = new OffscreenCanvas(w, h); return {canvas:c, context:c.getContext('2d')}; },
+  reset(cc, w, h){ cc.canvas.width = w; cc.canvas.height = h; },
+  destroy(cc){ if(cc.canvas){ cc.canvas.width = 0; cc.canvas.height = 0; } cc.canvas = null; cc.context = null; }
+};
+const filterFactory = { addFilter(){ return 'none'; }, addHCMFilter(){ return 'none'; },
+  addHighlightHCMFilter(){ return 'none'; }, destroy(){} };
+const reply = (m, t) => self.postMessage(Object.assign({__sr:1}, m), t || []);
+self.addEventListener('message', async ev => {
+  const m = ev.data;
+  if(!m || m.__sr !== 1) return;
+  try{
+    if(m.cmd === 'ping'){
+      const c = new OffscreenCanvas(4, 4), x = c.getContext('2d');
+      const ok = !!x && typeof c.convertToBlob === 'function' && typeof c.transferToImageBitmap === 'function';
+      reply({id:m.id, ok});
+    }else if(m.cmd === 'open'){
+      const task = pdfjsLib.getDocument({ data:m.data, isEvalSupported:false, disableFontFace:true,
+        useSystemFonts:false, canvasFactory, filterFactory });
+      docs.set(m.key, task.promise);
+      const doc = await task.promise;
+      reply({id:m.id, ok:true, numPages:doc.numPages});
+    }else if(m.cmd === 'close'){
+      const p = docs.get(m.key); docs.delete(m.key);
+      if(p) p.then(d => d.destroy()).catch(() => {});
+      reply({id:m.id, ok:true});
+    }else if(m.cmd === 'cancel'){
+      dead.add(m.target);
+      const t = tasks.get(m.target); if(t) t.cancel();
+    }else if(m.cmd === 'render'){
+      const p = docs.get(m.key);
+      if(!p) throw new Error('not open');
+      const doc = await p;
+      if(dead.has(m.id)){ const e = new Error('cancelled'); e.name = 'RenderingCancelledException'; throw e; }
+      const page = await doc.getPage(m.n);
+      try{
+        if(dead.has(m.id)){ const e = new Error('cancelled'); e.name = 'RenderingCancelledException'; throw e; }
+        const base = page.getViewport({scale:1});
+        const fit = Math.min(m.sw/base.width, m.sh/base.height);
+        const css = fit * m.zoom;
+        const vp = page.getViewport({scale:css});
+        const w = Math.floor(vp.width), h = Math.floor(vp.height);
+        let d = m.dcap; const px = w*h*d*d;
+        if(px > m.maxpx) d = d * Math.sqrt(m.maxpx/px);
+        const bw = Math.max(1, Math.floor(w*d)), bh = Math.max(1, Math.floor(h*d));
+        const c = new OffscreenCanvas(bw, bh);
+        const cx = c.getContext('2d', {alpha:false});
+        cx.fillStyle = '#fff'; cx.fillRect(0, 0, bw, bh);
+        const task = page.render({ canvasContext:cx, viewport:page.getViewport({scale:css*d}) });
+        tasks.set(m.id, task);
+        try{ await task.promise; } finally{ tasks.delete(m.id); }
+        let blob = null;
+        if(m.jpeg){ try{ blob = await c.convertToBlob({type:'image/jpeg', quality:m.q}); }catch(e){} }
+        const bmp = c.transferToImageBitmap();
+        c.width = 0; c.height = 0;
+        reply({id:m.id, ok:true, bmp, blob, fit, w, h}, [bmp]);
+      }finally{
+        try{ page.cleanup(); }catch(e){}
+        // pdf.js keeps document-wide caches growing over a long warm-up
+        if(++drawn % 8 === 0 && !tasks.size) doc.cleanup().catch(() => {});
+      }
+    }
+  }catch(err){
+    reply({id:m.id, ok:false, cancelled: !!err && err.name === 'RenderingCancelledException',
+      msg: String(err && err.message || err)});
+  }finally{
+    if(m.cmd === 'render') dead.delete(m.id);
+  }
+});
+`;
+const PageRender = {
+  w:null, ok:false, seq:0, calls:new Map(), docs:0,
+  async init(){
+    if(!usingRealWorker || !pdfWorkerCode || typeof OffscreenCanvas === 'undefined') return false;
+    try{
+      let lib = await (await fetch(PDFJS_URL)).text();
+      /* The thread draws embedded fonts as outlines (it can't install them as
+         web fonts). A font the PDF only names, like plain Helvetica, has no
+         outlines to draw, so for those pdf.js is let to use ordinary text
+         drawing with a stand-in typeface, exactly as it does on the page.
+         If this pdf.js doesn't look as expected, the thread isn't used. */
+      const fontRule = /this\.disableFontFace=!0===(\w+);/g;
+      if((lib.match(fontRule) || []).length !== 1) return false;
+      lib = lib.replace(fontRule, 'this.disableFontFace=!0===$1&&!this.missingFile;');
+      const url = URL.createObjectURL(new Blob([lib, '\n;\n', pdfWorkerCode, '\n;\n', RENDER_THREAD_SRC],
+                                               {type:'text/javascript'}));
+      this.w = new Worker(url);
+      this.w.onmessage = ev => {
+        const m = ev.data;
+        if(!m || m.__sr !== 1) return;     // pdf.js's own hello from inside the thread
+        const c = this.calls.get(m.id); if(!c) { if(m.bmp) m.bmp.close(); return; }
+        this.calls.delete(m.id);
+        c(m);
+      };
+      this.w.onerror = () => this.fail();
+      const pong = await Promise.race([this.call({cmd:'ping'}), new Promise(r => setTimeout(() => r(null), 4000))]);
+      this.ok = !!(pong && pong.ok);
+      if(!this.ok) this.fail();
+    }catch(err){ console.warn('page drawing thread unavailable:', err); this.fail(); }
+    return this.ok;
+  },
+  fail(){
+    this.ok = false;
+    try{ this.w && this.w.terminate(); }catch(err){}
+    this.w = null;
+    const pending = [...this.calls.values()]; this.calls.clear();
+    pending.forEach(c => c({ok:false, msg:'thread stopped'}));
+  },
+  call(m, transfer){
+    const id = ++this.seq;
+    return new Promise(res => {
+      if(!this.w){ res({ok:false, msg:'no thread'}); return; }
+      this.calls.set(id, res);
+      this.w.postMessage(Object.assign({__sr:1, id}, m), transfer || []);
+    });
+  },
+  // Opens a copy of the score on the drawing thread. Returns a key, or null.
+  async open(blob){
+    if(!this.ok) return null;
+    const key = 'd' + (++this.docs);
+    const buf = await blob.arrayBuffer();
+    const r = await this.call({cmd:'open', key, data:buf}, [buf]);
+    if(!r.ok){ this.close(key); return null; }
+    return {key, numPages:r.numPages};
+  },
+  close(key){ if(key && this.w) this.call({cmd:'close', key}); },
+  /* Draw page n into a bitmap. Returns {task, promise} shaped like a pdf.js
+     render task, so callers cancel it the same way; the promise resolves with
+     {src, fit, w, h, blob} and rejects with RenderingCancelledException. */
+  draw(key, n, zoom, sw, sh, jpeg){
+    const id = this.seq + 1;
+    const task = { cancel: () => { if(this.w) this.w.postMessage({__sr:1, cmd:'cancel', target:id}); } };
+    const p = this.call({cmd:'render', key, n, zoom, sw, sh, dcap:dprCap(), maxpx:MAX_PAGE_PIXELS,
+                         jpeg:!!jpeg, q:RASTER_Q});
+    task.promise = p.then(m => {
+      if(m.ok) return {src:m.bmp, fit:m.fit, w:m.w, h:m.h, blob:m.blob || null};
+      const e = new Error(m.msg || 'render failed');
+      e.name = m.cancelled ? 'RenderingCancelledException' : 'PageThreadError';
+      throw e;
+    });
+    return task;
+  }
+};
+
+/* Draw a page at fit size (zoom 1) or zoomed, on the drawing thread when the
+   score is open there, otherwise with pdf.js here as before. Same contract
+   either way: {task, promise}, the promise giving {src, fit, w, h, blob}. A
+   failure on the thread falls back to the main-thread draw once. */
+function drawPage(pdf, n, zoom, sw = stageW, sh = stageH, jpeg = true, polite = null){
+  const key = pdf && pdf.__rk;
+  if(key && PageRender.ok){
+    const t = PageRender.draw(key, n, zoom, sw, sh, jpeg);
+    let fallback = null;
+    const task = { cancel(){ t.cancel(); if(fallback) fallback.cancel(); } };
+    task.promise = t.promise.catch(err => {
+      if(err && err.name === 'RenderingCancelledException') throw err;
+      console.warn('page thread draw failed, drawing here instead:', err);
+      if(!pdf.getPage) throw err;
+      fallback = drawPageHere(pdf, n, zoom, sw, sh, polite);
+      return fallback.promise;
+    });
+    return task;
+  }
+  return drawPageHere(pdf, n, zoom, sw, sh, polite);
+}
+function drawPageHere(pdf, n, zoom, sw, sh, polite){
+  let inner = null, cancelled = false;
+  const task = { cancel(){ cancelled = true; if(inner) try{ inner.cancel(); }catch(err){} } };
+  task.promise = (async () => {
+    const page = await pdf.getPage(n);
+    try{
+      if(cancelled){ const e = new Error('cancelled'); e.name = 'RenderingCancelledException'; throw e; }
+      const g = pageGeom(page, zoom, sw, sh);
+      const {c, task:t} = rasterize(page, g);
+      inner = t;
+      if(polite) politely(t, polite);
+      try{ await t.promise; }
+      catch(err){ releaseSource(c); throw err; }
+      return {src:c, fit:g.fit, w:g.w, h:g.h, blob:null};
+    }finally{ releasePage(page); }
+  })();
+  return task;
+}
+
+// Ties a drawing-thread copy to a pdf.js document, closed along with it.
+function attachThread(pdf, opened){
+  if(!pdf || !opened) return;
+  if(opened.numPages !== pdf.numPages){ PageRender.close(opened.key); return; }
+  pdf.__rk = opened.key;
+  const destroy = pdf.destroy.bind(pdf);
+  pdf.destroy = () => { PageRender.close(opened.key); pdf.__rk = null; return destroy(); };
 }
 
 // Parsing now happens on the main thread, so give the browser a frame to paint
@@ -13108,7 +13332,10 @@ async function openDoc(id, opts){
     clearCache(); V.fit = 0;
     V.ink = (await DB.get(K.ink(id))) || {};
     for(const k in V.ink) for(const s of V.ink[k]) s.b = null;   // recompute bounds lazily
+    // the drawing thread opens its own copy alongside; null means draw here
+    const onThread = PageRender.open(blob).catch(() => null);
     V.pdf = await pdfDoc(new Uint8Array(await blob.arrayBuffer()));
+    attachThread(V.pdf, await onThread);
     // an explicit page (opening straight into a section) wins over where you left off
     V.page = Math.max(1, Math.min(V.pdf.numPages, (opts && opts.page) || doc.page || 1));
     await Raster.open(id);
@@ -13431,7 +13658,9 @@ const Raster = {
   },
 
   save(id, n, e){
-    if(!this.usable() || !id || !e || e.saved || !e.canvas || typeof e.canvas.close === 'function') return;
+    if(!this.usable() || !id || !e || e.saved || !e.canvas) return;
+    // a bitmap can't be encoded here; the drawing thread sends its JPEG along
+    if(typeof e.canvas.close === 'function' && !e.blob) return;
     if(!this.wanted(id)) return;
     const key = this.key(id, e.sk, n);
     if(this.have.has(key) || this.queued.has(key)) return;
@@ -13441,7 +13670,7 @@ const Raster = {
       this.queued.delete(old.key);
       this.settle(old.e);
     }
-    e.saving = true;
+    e.saving = !e.blob;              // with the JPEG in hand the pixels needn't wait
     this.queued.add(key);
     this.queue.push({id, n, e, key});
     this.pump();
@@ -13460,8 +13689,9 @@ const Raster = {
         if(!job) break;
         this.queued.delete(job.key);
         try{
-          if(this.usable() && job.e.canvas.width){
-            const blob = await canvasBlob(job.e.canvas, RASTER_TYPE, RASTER_Q);
+          if(this.usable() && (job.e.blob || job.e.canvas.width)){
+            const blob = job.e.blob || await canvasBlob(job.e.canvas, RASTER_TYPE, RASTER_Q);
+            job.e.blob = null;
             this.settle(job.e);                 // the encoder has its copy
             if(await this.write(job.id, job.key, {blob, fit:job.e.fit, w:job.e.w, h:job.e.h})) job.e.saved = true;
           }
@@ -13589,7 +13819,12 @@ const Prep = {
     const have = new Set(await DB.keys(Raster.prefix(id)));
     const blob = await DB.get(K.pdf(id));
     if(!blob || this.hold) return !blob;
-    const pdf = await pdfDoc(new Uint8Array(await blob.arrayBuffer()));
+    // on the drawing thread when there is one: no main-thread pdf.js copy at all
+    let pdf = null;
+    const opened = await PageRender.open(blob).catch(() => null);
+    if(opened) pdf = { __rk:opened.key, numPages:opened.numPages,
+                       cleanup(){ return Promise.resolve(); }, destroy(){ PageRender.close(opened.key); } };
+    else pdf = await pdfDoc(new Uint8Array(await blob.arrayBuffer()));
     try{
       for(let n = 1; n <= pdf.numPages; n++){
         if(this.hold) return false;
@@ -13598,20 +13833,17 @@ const Prep = {
         await Raster.drained();
         await quietMoment();
         if(this.hold || document.hidden) return false;
-        const page = await pdf.getPage(n);
-        const g = pageGeom(page, 1, sw, sh);
-        const {c, task} = rasterize(page, g);
+        const task = drawPage(pdf, n, 1, sw, sh, true);
         this.task = task;
-        try{ await task.promise; }
+        let r;
+        try{ r = await task.promise; }
         catch(err){
-          releaseSource(c);
           if(err && err.name === 'RenderingCancelledException') return false;
           continue;                        // one bad page shouldn't stop the rest
         }finally{
           this.task = null;
-          releasePage(page);
         }
-        const e = {canvas:c, fit:g.fit, w:g.w, h:g.h, sk};
+        const e = {canvas:r.src, fit:r.fit, w:r.w, h:r.h, sk, blob:r.blob};
         Raster.save(id, n, e);
         freeEntry(e);                      // memory lets go once it's written
         if(n % 8 === 0){ try{ const r = pdf.cleanup(); if(r && r.catch) r.catch(()=>{}); }catch(err){} }
@@ -13731,16 +13963,12 @@ function startJob(n, sk, near){
       if(!e){
         // the reader's own render always goes first
         if(job.dead || pdf !== V.pdf || (V.rendering && !job.adopted)) return null;
-        const page = await pdf.getPage(n);
-        if(job.dead || pdf !== V.pdf || (V.rendering && !job.adopted)) return null;
-        const g = pageGeom(page, 1);
-        const {c, task} = rasterize(page, g);
-        politely(task, () => job.adopted || job.dead);
+        const task = drawPage(pdf, n, 1, stageW, stageH, true, () => job.adopted || job.dead);
         job.task = task;
-        try{ await task.promise; }
-        catch(err){ releaseSource(c); throw err; }
-        finally{ job.task = null; releasePage(page); }
-        e = {canvas:c, fit:g.fit, w:g.w, h:g.h, sk};
+        let r;
+        try{ r = await task.promise; }
+        finally{ job.task = null; }
+        e = {canvas:r.src, fit:r.fit, w:r.w, h:r.h, sk, blob:r.blob};
       }
       // A draw that finished is worth keeping even if the job was called off;
       // only a different document or screen shape makes it useless.
@@ -13862,14 +14090,11 @@ async function fetchForView(n, sk, pdf){
   }
 
   if(V.want !== null) return null;
-  const page = await pdf.getPage(n);
-  if(V.want !== null || pdf !== V.pdf) return null;
-  const g = pageGeom(page, 1);
-  const {c, task} = rasterize(page, g);
+  const task = drawPage(pdf, n, 1);
   liveTask = task;
-  try{ await task.promise; }
+  let r;
+  try{ r = await task.promise; }
   catch(err){
-    releaseSource(c);
     if(err && err.name === 'RenderingCancelledException'){
       // cancelled with nowhere newer to go: ask for this page again
       if(V.want === null) V.want = V.page;
@@ -13877,16 +14102,14 @@ async function fetchForView(n, sk, pdf){
     }
     throw err;
   }finally{
+    /* Whatever became of the render, its page has been released (here, or on
+       the drawing thread): every abandoned page of a fast tap-through staying
+       resident is how a few seconds of tapping once reached gigabytes. */
     liveTask = null;
-    /* Whatever became of the render, pdf.js has now parsed this page and is
-       holding its images and fonts. Releasing only on success meant every
-       abandoned page of a fast tap-through stayed resident — which is how
-       a few seconds of tapping reached gigabytes and got the tab killed. */
-    releasePage(page);
   }
-  if(pdf !== V.pdf || sk !== stageKey()){ releaseSource(c); return null; }
+  if(pdf !== V.pdf || sk !== stageKey()){ releaseSource(r.src); return null; }
   // Finished is finished: even if you've already tapped on, keep it.
-  const e = {canvas:c, fit:g.fit, w:g.w, h:g.h, sk};
+  const e = {canvas:r.src, fit:r.fit, w:r.w, h:r.h, sk, blob:r.blob};
   Raster.save(V.id, n, e);
   putCache(n, e);
   return e;
@@ -13927,34 +14150,31 @@ async function renderPage(keepPan){
       }else{
         // zoomed: pdf.js is needed now, for this page, at this scale
         if(bgJob) abortPrefetch();
-        const page = await pdf.getPage(target);
-        if(pdf !== V.pdf) return;
-        if(V.want !== null) continue;
-        const g = pageGeom(page, V.zoom);
-        V.fit = g.fit;
-        // draw straight into the hidden zoom canvas: no extra canvas, no copy
-        const c = spareZoomCanvas();
-        c.style.visibility = 'hidden';
-        c.width = g.bw; c.height = g.bh;
-        const zx = c.getContext('2d', {alpha:false});
-        zx.setTransform(1,0,0,1,0,0);
-        zx.fillStyle = '#fff'; zx.fillRect(0, 0, c.width, c.height);
-        const task = page.render({ canvasContext: zx, viewport: page.getViewport({scale: g.css*g.d}) });
+        const task = drawPage(pdf, target, V.zoom, stageW, stageH, false);
         liveTask = task;
-        let cancelled = false;
-        try{ await task.promise; }
+        let cancelled = false, r = null;
+        try{ r = await task.promise; }
         catch(err){
           if(err && err.name === 'RenderingCancelledException') cancelled = true;
-          else { releaseSource(c); throw err; }
+          else throw err;
         }finally{
           liveTask = null;
-          releasePage(page);
         }
-        if(pdf !== V.pdf){ releaseSource(c); return; }
+        if(pdf !== V.pdf){ if(r) releaseSource(r.src); return; }
         // Cancelled with nowhere newer to go would leave the page soft, so ask
         // for it again rather than stopping here.
         if(cancelled && V.want === null) V.want = V.page;
-        if(cancelled || V.want !== null){ releaseSource(c); continue; }
+        if(cancelled || V.want !== null){ if(r) releaseSource(r.src); continue; }
+        const g = {fit:r.fit, w:r.w, h:r.h};
+        V.fit = g.fit;
+        // into the hidden zoom canvas, shown in one step below
+        const c = spareZoomCanvas();
+        c.style.visibility = 'hidden';
+        c.width = r.src.width; c.height = r.src.height;
+        const zx = c.getContext('2d', {alpha:false});
+        zx.setTransform(1,0,0,1,0,0);
+        zx.drawImage(r.src, 0, 0);
+        releaseSource(r.src);
         // Show the crisp page in one step, over the stretched fit-size one.
         V.renderW = g.w; V.renderH = g.h;
         sizePageBox(g.w, g.h);
@@ -21637,6 +21857,7 @@ async function boot(){
   }
   try{
     await setupPdfEngine();
+    await PageRender.init();
     syncInkPanel();
     await loadLibrary();
     await ptRecover();
