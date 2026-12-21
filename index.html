@@ -4593,6 +4593,12 @@ async function setupPdfEngine(){
 const RENDER_THREAD_SRC = `
 const docs = new Map(), tasks = new Map(), dead = new Set();
 let drawn = 0;
+/* One page at a time per thread: drawn side by side, pages only slow each
+   other down and all arrive late. Waiting requests go highest priority
+   first (the page you're on, then the ones next to it, then the rest of the
+   score), the newest first among equals, and a cancelled one that hasn't
+   started yet costs nothing. */
+const queue = []; let busy = false;
 const canvasFactory = {
   create(w, h){ const c = new OffscreenCanvas(w, h); return {canvas:c, context:c.getContext('2d')}; },
   reset(cc, w, h){ cc.canvas.width = w; cc.canvas.height = h; },
@@ -4601,6 +4607,59 @@ const canvasFactory = {
 const filterFactory = { addFilter(){ return 'none'; }, addHCMFilter(){ return 'none'; },
   addHighlightHCMFilter(){ return 'none'; }, destroy(){} };
 const reply = (m, t) => self.postMessage(Object.assign({__sr:1}, m), t || []);
+const cancelled = () => { const e = new Error('cancelled'); e.name = 'RenderingCancelledException'; return e; };
+async function renderOne(m){
+  const p = docs.get(m.key);
+  if(!p) throw new Error('not open');
+  const doc = await p;
+  if(dead.has(m.id)) throw cancelled();
+  const page = await doc.getPage(m.n);
+  try{
+    if(dead.has(m.id)) throw cancelled();
+    const base = page.getViewport({scale:1});
+    const fit = Math.min(m.sw/base.width, m.sh/base.height);
+    const css = fit * m.zoom;
+    const vp = page.getViewport({scale:css});
+    const w = Math.floor(vp.width), h = Math.floor(vp.height);
+    let d = m.dcap; const px = w*h*d*d;
+    if(px > m.maxpx) d = d * Math.sqrt(m.maxpx/px);
+    const bw = Math.max(1, Math.floor(w*d)), bh = Math.max(1, Math.floor(h*d));
+    const c = new OffscreenCanvas(bw, bh);
+    const cx = c.getContext('2d', {alpha:false});
+    cx.fillStyle = '#fff'; cx.fillRect(0, 0, bw, bh);
+    const task = page.render({ canvasContext:cx, viewport:page.getViewport({scale:css*d}) });
+    tasks.set(m.id, task);
+    try{ await task.promise; } finally{ tasks.delete(m.id); }
+    let blob = null;
+    if(m.jpeg){ try{ blob = await c.convertToBlob({type:'image/jpeg', quality:m.q}); }catch(e){} }
+    const bmp = c.transferToImageBitmap();
+    c.width = 0; c.height = 0;
+    reply({id:m.id, ok:true, bmp, blob, fit, w, h}, [bmp]);
+  }finally{
+    try{ page.cleanup(); }catch(e){}
+    // pdf.js keeps document-wide caches growing over a long warm-up
+    if(++drawn % 8 === 0 && !tasks.size) doc.cleanup().catch(() => {});
+  }
+}
+function fail(m, err){
+  reply({id:m.id, ok:false, cancelled: !!err && err.name === 'RenderingCancelledException',
+    msg: String(err && err.message || err)});
+}
+async function pump(){
+  if(busy) return;
+  busy = true;
+  try{
+    while(queue.length){
+      let k = 0;
+      for(let i = 1; i < queue.length; i++)
+        if(queue[i].prio > queue[k].prio || (queue[i].prio === queue[k].prio && queue[i].seq > queue[k].seq)) k = i;
+      const m = queue.splice(k, 1)[0];
+      try{ await renderOne(m); }catch(err){ fail(m, err); }
+      finally{ dead.delete(m.id); }
+    }
+  }finally{ busy = false; }
+}
+let seq = 0;
 self.addEventListener('message', async ev => {
   const m = ev.data;
   if(!m || m.__sr !== 1) return;
@@ -4617,54 +4676,28 @@ self.addEventListener('message', async ev => {
       reply({id:m.id, ok:true, numPages:doc.numPages});
     }else if(m.cmd === 'close'){
       const p = docs.get(m.key); docs.delete(m.key);
+      for(let i = queue.length - 1; i >= 0; i--) if(queue[i].key === m.key) fail(queue.splice(i, 1)[0], cancelled());
       if(p) p.then(d => d.destroy()).catch(() => {});
       reply({id:m.id, ok:true});
     }else if(m.cmd === 'cancel'){
+      const i = queue.findIndex(q => q.id === m.target);
+      if(i >= 0){ fail(queue.splice(i, 1)[0], cancelled()); return; }
       dead.add(m.target);
       const t = tasks.get(m.target); if(t) t.cancel();
+    }else if(m.cmd === 'prio'){
+      const q = queue.find(q => q.id === m.target); if(q){ q.prio = m.prio; q.seq = ++seq; }
     }else if(m.cmd === 'render'){
-      const p = docs.get(m.key);
-      if(!p) throw new Error('not open');
-      const doc = await p;
-      if(dead.has(m.id)){ const e = new Error('cancelled'); e.name = 'RenderingCancelledException'; throw e; }
-      const page = await doc.getPage(m.n);
-      try{
-        if(dead.has(m.id)){ const e = new Error('cancelled'); e.name = 'RenderingCancelledException'; throw e; }
-        const base = page.getViewport({scale:1});
-        const fit = Math.min(m.sw/base.width, m.sh/base.height);
-        const css = fit * m.zoom;
-        const vp = page.getViewport({scale:css});
-        const w = Math.floor(vp.width), h = Math.floor(vp.height);
-        let d = m.dcap; const px = w*h*d*d;
-        if(px > m.maxpx) d = d * Math.sqrt(m.maxpx/px);
-        const bw = Math.max(1, Math.floor(w*d)), bh = Math.max(1, Math.floor(h*d));
-        const c = new OffscreenCanvas(bw, bh);
-        const cx = c.getContext('2d', {alpha:false});
-        cx.fillStyle = '#fff'; cx.fillRect(0, 0, bw, bh);
-        const task = page.render({ canvasContext:cx, viewport:page.getViewport({scale:css*d}) });
-        tasks.set(m.id, task);
-        try{ await task.promise; } finally{ tasks.delete(m.id); }
-        let blob = null;
-        if(m.jpeg){ try{ blob = await c.convertToBlob({type:'image/jpeg', quality:m.q}); }catch(e){} }
-        const bmp = c.transferToImageBitmap();
-        c.width = 0; c.height = 0;
-        reply({id:m.id, ok:true, bmp, blob, fit, w, h}, [bmp]);
-      }finally{
-        try{ page.cleanup(); }catch(e){}
-        // pdf.js keeps document-wide caches growing over a long warm-up
-        if(++drawn % 8 === 0 && !tasks.size) doc.cleanup().catch(() => {});
-      }
+      m.seq = ++seq; m.prio = m.prio || 0;
+      queue.push(m); pump();
     }
-  }catch(err){
-    reply({id:m.id, ok:false, cancelled: !!err && err.name === 'RenderingCancelledException',
-      msg: String(err && err.message || err)});
-  }finally{
-    if(m.cmd === 'render') dead.delete(m.id);
-  }
+  }catch(err){ fail(m, err); }
 });
 `;
 const PageRender = {
-  w:null, ok:false, seq:0, calls:new Map(), docs:0,
+  /* A small pool of drawing threads. A 300 dpi scan takes a good part of a
+     second to draw even off the main thread, so one thread alone can't keep
+     ahead of fast tapping; two or three draw pages side by side. */
+  ws:[], ok:false, size:0, seq:0, calls:new Map(), docs:0, opened:new Map(),
   async init(){
     if(!usingRealWorker || !pdfWorkerCode || typeof OffscreenCanvas === 'undefined') return false;
     try{
@@ -4679,55 +4712,80 @@ const PageRender = {
       lib = lib.replace(fontRule, 'this.disableFontFace=!0===$1&&!this.missingFile;');
       const url = URL.createObjectURL(new Blob([lib, '\n;\n', pdfWorkerCode, '\n;\n', RENDER_THREAD_SRC],
                                                {type:'text/javascript'}));
-      this.w = new Worker(url);
-      this.w.onmessage = ev => {
-        const m = ev.data;
-        if(!m || m.__sr !== 1) return;     // pdf.js's own hello from inside the thread
-        const c = this.calls.get(m.id); if(!c) { if(m.bmp) m.bmp.close(); return; }
-        this.calls.delete(m.id);
-        c(m);
-      };
-      this.w.onerror = () => this.fail();
-      const pong = await Promise.race([this.call({cmd:'ping'}), new Promise(r => setTimeout(() => r(null), 4000))]);
-      this.ok = !!(pong && pong.ok);
-      if(!this.ok) this.fail();
-    }catch(err){ console.warn('page drawing thread unavailable:', err); this.fail(); }
+      // Some browsers under-report cores for privacy; two threads suit any phone
+      const want = Math.min(3, Math.max(2, (navigator.hardwareConcurrency || 4) - 2));
+      for(let i = 0; i < want; i++){
+        const w = new Worker(url);
+        w.load = 0;
+        w.onmessage = ev => this.onMsg(w, ev);
+        w.onerror = () => this.drop(w);
+        this.ws.push(w);
+      }
+      const pongs = await Promise.all(this.ws.map(w => Promise.race([
+        this.send(w, {cmd:'ping'}).promise, new Promise(r => setTimeout(() => r(null), 4000))])));
+      this.ws.slice().forEach((w, i) => { if(!(pongs[i] && pongs[i].ok)) this.drop(w); });
+    }catch(err){ console.warn('page drawing thread unavailable:', err); this.ws.slice().forEach(w => this.drop(w)); }
+    this.size = this.ws.length; this.ok = this.size > 0;
     return this.ok;
   },
-  fail(){
-    this.ok = false;
-    try{ this.w && this.w.terminate(); }catch(err){}
-    this.w = null;
-    const pending = [...this.calls.values()]; this.calls.clear();
-    pending.forEach(c => c({ok:false, msg:'thread stopped'}));
+  onMsg(w, ev){
+    const m = ev.data;
+    if(!m || m.__sr !== 1) return;     // pdf.js's own hello from inside the thread
+    const c = this.calls.get(m.id);
+    if(!c){ if(m.bmp) m.bmp.close(); return; }
+    this.calls.delete(m.id); w.load = Math.max(0, w.load - 1);
+    c.res(m);
   },
-  call(m, transfer){
+  drop(w){
+    try{ w.terminate(); }catch(err){}
+    this.ws = this.ws.filter(x => x !== w);
+    this.size = this.ws.length; this.ok = this.size > 0;
+    for(const [id, c] of [...this.calls]) if(c.w === w){ this.calls.delete(id); c.res({ok:false, msg:'thread stopped'}); }
+  },
+  send(w, m, transfer){
     const id = ++this.seq;
-    return new Promise(res => {
-      if(!this.w){ res({ok:false, msg:'no thread'}); return; }
-      this.calls.set(id, res);
-      this.w.postMessage(Object.assign({__sr:1, id}, m), transfer || []);
+    const promise = new Promise(res => {
+      if(!w || !this.ws.includes(w)){ res({ok:false, msg:'no thread'}); return; }
+      this.calls.set(id, {res, w});
+      w.load++;
+      w.postMessage(Object.assign({__sr:1, id}, m), transfer || []);
     });
+    return {id, promise};
   },
-  // Opens a copy of the score on the drawing thread. Returns a key, or null.
+  // Opens a copy of the score on every drawing thread. Returns {key, numPages}, or null.
   async open(blob){
     if(!this.ok) return null;
     const key = 'd' + (++this.docs);
     const buf = await blob.arrayBuffer();
-    const r = await this.call({cmd:'open', key, data:buf}, [buf]);
-    if(!r.ok){ this.close(key); return null; }
-    return {key, numPages:r.numPages};
+    const ws = this.ws.slice();
+    const rs = await Promise.all(ws.map((w, i) => {
+      const data = i === ws.length - 1 ? buf : buf.slice(0);
+      return this.send(w, {cmd:'open', key, data}, [data]).promise;
+    }));
+    const good = ws.filter((w, i) => rs[i].ok);
+    ws.forEach((w, i) => { if(!rs[i].ok) this.send(w, {cmd:'close', key}); });
+    if(!good.length) return null;
+    this.opened.set(key, good);
+    return {key, numPages: rs[ws.indexOf(good[0])].numPages};
   },
-  close(key){ if(key && this.w) this.call({cmd:'close', key}); },
-  /* Draw page n into a bitmap. Returns {task, promise} shaped like a pdf.js
-     render task, so callers cancel it the same way; the promise resolves with
-     {src, fit, w, h, blob} and rejects with RenderingCancelledException. */
-  draw(key, n, zoom, sw, sh, jpeg){
-    const id = this.seq + 1;
-    const task = { cancel: () => { if(this.w) this.w.postMessage({__sr:1, cmd:'cancel', target:id}); } };
-    const p = this.call({cmd:'render', key, n, zoom, sw, sh, dcap:dprCap(), maxpx:MAX_PAGE_PIXELS,
-                         jpeg:!!jpeg, q:RASTER_Q});
-    task.promise = p.then(m => {
+  close(key){
+    for(const w of (this.opened.get(key) || [])) if(this.ws.includes(w)) this.send(w, {cmd:'close', key});
+    this.opened.delete(key);
+  },
+  has(key){ return !!key && (this.opened.get(key) || []).some(w => this.ws.includes(w)); },
+  /* Draw page n into a bitmap, on whichever thread holding the score is least
+     busy. Returns {task, promise} shaped like a pdf.js render task, so callers
+     cancel it the same way; the promise resolves with {src, fit, w, h, blob}
+     and rejects with RenderingCancelledException. */
+  draw(key, n, zoom, sw, sh, jpeg, prio = 0){
+    const ws = (this.opened.get(key) || []).filter(w => this.ws.includes(w));
+    const w = ws.reduce((a, b) => (b.load < a.load ? b : a), ws[0]);
+    const {id, promise} = this.send(w, {cmd:'render', key, n, zoom, sw, sh, dcap:dprCap(),
+                                        maxpx:MAX_PAGE_PIXELS, jpeg:!!jpeg, q:RASTER_Q, prio});
+    const alive = () => w && this.ws.includes(w);
+    const task = { cancel: () => { if(alive()) w.postMessage({__sr:1, cmd:'cancel', target:id}); },
+                   setPrio: p => { if(alive()) w.postMessage({__sr:1, cmd:'prio', target:id, prio:p}); } };
+    task.promise = promise.then(m => {
       if(m.ok) return {src:m.bmp, fit:m.fit, w:m.w, h:m.h, blob:m.blob || null};
       const e = new Error(m.msg || 'render failed');
       e.name = m.cancelled ? 'RenderingCancelledException' : 'PageThreadError';
@@ -4741,12 +4799,12 @@ const PageRender = {
    score is open there, otherwise with pdf.js here as before. Same contract
    either way: {task, promise}, the promise giving {src, fit, w, h, blob}. A
    failure on the thread falls back to the main-thread draw once. */
-function drawPage(pdf, n, zoom, sw = stageW, sh = stageH, jpeg = true, polite = null){
+function drawPage(pdf, n, zoom, sw = stageW, sh = stageH, jpeg = true, polite = null, prio = 0){
   const key = pdf && pdf.__rk;
-  if(key && PageRender.ok){
-    const t = PageRender.draw(key, n, zoom, sw, sh, jpeg);
+  if(PageRender.has(key)){
+    const t = PageRender.draw(key, n, zoom, sw, sh, jpeg, prio);
     let fallback = null;
-    const task = { cancel(){ t.cancel(); if(fallback) fallback.cancel(); } };
+    const task = { cancel(){ t.cancel(); if(fallback) fallback.cancel(); }, setPrio: t.setPrio };
     task.promise = t.promise.catch(err => {
       if(err && err.name === 'RenderingCancelledException') throw err;
       console.warn('page thread draw failed, drawing here instead:', err);
@@ -13329,6 +13387,7 @@ async function openDoc(id, opts){
     if(V.pdf){ const prev = V.pdf; V.pdf = null;
       try{ const r = prev.destroy(); if(r && r.catch) r.catch(()=>{}); }catch(err){} }
     V.id = id; V.doc = doc; V.page = 1; V.zoom = 1; V.undo = []; V.dirty = false;
+    navDir = 0; navStreak = 0; lastShownN = 0;
     clearCache(); V.fit = 0;
     V.ink = (await DB.get(K.ink(id))) || {};
     for(const k in V.ink) for(const s of V.ink[k]) s.b = null;   // recompute bounds lazily
@@ -13417,8 +13476,8 @@ function closeDocument(){
    The budget is in PIXELS rather than pages. Eight pages of a small vector
    score is 24MB; eight pages of a large scan is several times that, and iOS
    kills a tab that asks for too much canvas at once. */
-const CACHE_MAX = 6;             // pages, at most
-const CACHE_PIXELS = 14e6;       // ...and roughly 56MB of bitmap, whichever binds first
+const CACHE_MAX = 12;            // pages, at most
+const CACHE_PIXELS = 24e6;       // ...and roughly 96MB of bitmap, whichever binds first
                                  // (an iPad page is 3.5-5.5 MP, a phone page under 1 MP)
 
 function dprCap(){ return Math.min(window.devicePixelRatio || 1, 2); }
@@ -13441,7 +13500,7 @@ function sweepSoon(){
   // a document-wide sweep once the paging has settled, for anything the
   // per-page release missed
   sweepTimer = setTimeout(() => {
-    if(!V.pdf || V.rendering || liveTask || bgJob) return;
+    if(!V.pdf || V.rendering || liveTask || jobs.size) return;
     // document-wide cleanup returns a PROMISE and rejects if anything is still
     // rendering; a bare try/catch never sees that and it surfaces as an error.
     try{ const r = V.pdf.cleanup(); if(r && r.catch) r.catch(()=>{}); }catch(err){}
@@ -13497,6 +13556,7 @@ function releaseSource(s){
 }
 function freeEntry(e){
   if(!e || !e.canvas) return;
+  if(e.inPassing){ e.freeAfterPass = true; return; }   // waiting to be shown in passing
   if(e.saving){ e.freeLater = true; return; }
   releaseSource(e.canvas);
 }
@@ -13530,7 +13590,15 @@ function dropStale(){
    was the next one: every swipe slid in black and every tap waited on a render. */
 function cacheWindow(){
   const p = V.page, N = V.pdf ? V.pdf.numPages : 0;
-  return [p, p+1, p-1, p+2, p+3, p-2].filter(n => n >= 1 && n <= N);
+  /* Tapping quickly one way, the next several pages that way are what's
+     wanted: the window leans ahead, so each tap finds its page ready. */
+  let w;
+  if(navStreak >= 2 && navDir) {
+    w = [p];
+    for(let i = 1; i <= 10; i++) w.push(p + navDir*i);
+    w.push(p - navDir);
+  }else w = [p, p+1, p-1, p+2, p+3, p-2];
+  return w.filter(n => n >= 1 && n <= N);
 }
 function cacheSlots(){
   let px = 0;
@@ -13565,6 +13633,7 @@ const RASTER_TYPE = 'image/jpeg', RASTER_Q = 0.9;
 const RASTER_BUDGET = 300e6;         // bytes across the whole library, at most
 const WARM_WHOLE_SCORE = true;       // prepare every page while idle, not just neighbours
 const WARM_DELAY = 1500;             // ms without a page turn before that starts
+const RASTER_MEM = 64e6;             // saved JPEGs of the open score kept in memory, at most
 
 function decodeImage(blob){
   if(window.createImageBitmap){
@@ -13594,7 +13663,7 @@ async function quietMoment(){
 
 const Raster = {
   doc:null, have:new Set(), queued:new Set(), queue:[], pumping:false, waiters:[],
-  index:null, indexTimer:null, budgetBytes:0, off:false,
+  index:null, indexTimer:null, budgetBytes:0, off:false, mem:new Map(),
 
   prefix(id){ return 'raster:' + id + ':'; },
   key(id, sk, n){ return this.prefix(id) + 'v' + RASTER_V + ':' + sk + ':' + n; },
@@ -13630,29 +13699,54 @@ const Raster = {
   // Which pages of this score are already saved: one keys-only read on open,
   // so every later check is a Set lookup with no storage round trip.
   async open(id){
-    this.doc = id; this.have = new Set();
+    this.doc = id; this.have = new Set(); this.mem = new Map();
     if(!this.usable()) return;
     const keys = await DB.keys(this.prefix(id));
     if(this.doc !== id) return;
     for(const k of keys) this.have.add(k);
+    this.fillMem(id);
     const ix = await this.loadIndex();
     (ix[id] || (ix[id] = {bytes:0, t:0})).t = Date.now();
     this.saveIndexSoon();
   },
   has(n, sk){ return this.doc !== null && this.have.has(this.key(this.doc, sk, n)); },
 
+  /* The open score's saved pages are read from storage in one go and kept as
+     compressed JPEGs (a few tens of megabytes for a long scan), so tapping
+     through quickly never waits on a storage read per page — only on a
+     native image decode of a few milliseconds. */
+  async fillMem(id){
+    try{
+      const pre = this.prefix(id), range = IDBKeyRange.bound(pre, pre + '\uffff');
+      const db = await idb();
+      const [keys, recs] = await new Promise((res, rej) => {
+        const t = db.transaction(IDB_STORE, 'readonly'), st = t.objectStore(IDB_STORE);
+        const a = st.getAllKeys(range), b = st.getAll(range);
+        t.oncomplete = () => res([a.result, b.result]);
+        t.onerror = t.onabort = () => rej(t.error);
+      });
+      if(this.doc !== id) return;
+      let bytes = 0;
+      for(let i = 0; i < keys.length; i++){
+        const r = recs[i]; if(!r || !r.blob) continue;
+        bytes += r.blob.size; if(bytes > RASTER_MEM) break;
+        if(!this.mem.has(keys[i])) this.mem.set(keys[i], r);
+      }
+    }catch(err){ /* reads from storage one page at a time instead */ }
+  },
+
   async load(id, sk, n){
     const key = this.key(id, sk, n);
     if(!this.have.has(key)) return null;
-    let rec = null;
-    try{ rec = await idbRun('readonly', s => s.get(key)); }catch(err){}
-    if(!rec || !rec.blob){ this.have.delete(key); return null; }
+    let rec = this.mem.get(key) || null;
+    if(!rec){ try{ rec = await idbRun('readonly', s => s.get(key)); }catch(err){} }
+    if(!rec || !rec.blob){ this.have.delete(key); this.mem.delete(key); return null; }
     try{
       const img = await decodeImage(rec.blob);
       return {canvas:img, fit:rec.fit, w:rec.w, h:rec.h, sk, saved:true};
     }catch(err){
       // unreadable: forget it, and pdf.js draws the page again
-      this.have.delete(key); DB.del(key);
+      this.have.delete(key); this.mem.delete(key); DB.del(key);
       return null;
     }
   },
@@ -13664,8 +13758,9 @@ const Raster = {
     if(!this.wanted(id)) return;
     const key = this.key(id, e.sk, n);
     if(this.have.has(key) || this.queued.has(key)) return;
-    // never let unsaved pages pile up in memory behind a slow disk
-    while(this.queue.length >= 3){
+    // never let unsaved pixels pile up in memory behind a slow disk; pages that
+    // arrive already encoded cost only their JPEG, so more of them may wait
+    while(this.queue.filter(j => !j.e.blob).length >= 3 || this.queue.length >= 40){
       const old = this.queue.shift();
       this.queued.delete(old.key);
       this.settle(old.e);
@@ -13684,7 +13779,8 @@ const Raster = {
     this.pumping = true;
     try{
       while(this.queue.length){
-        await quietMoment();
+        // encoding happens here for a canvas; a ready JPEG is just a storage write
+        if(!this.queue[0].e.blob) await quietMoment();
         const job = this.queue.shift();
         if(!job) break;
         this.queued.delete(job.key);
@@ -13719,7 +13815,7 @@ const Raster = {
       await this.evict(id, 0);
       try{ await put(); }catch(e2){ this.off = true; return false; }
     }
-    if(id === this.doc) this.have.add(key);
+    if(id === this.doc){ this.have.add(key); if(rec.blob.size < 2e6) this.mem.set(key, rec); }
     const ix = await this.loadIndex();
     const ent = ix[id] || (ix[id] = {bytes:0, t:Date.now()});
     ent.bytes = (ent.bytes || 0) + rec.blob.size;
@@ -13749,7 +13845,7 @@ const Raster = {
     const ix = await this.loadIndex();
     delete ix[id];
     this.saveIndexSoon();
-    if(this.doc === id) this.have = new Set();
+    if(this.doc === id){ this.have = new Set(); this.mem = new Map(); }
     await DB.delPrefix(this.prefix(id));
   },
 
@@ -13763,7 +13859,7 @@ const Raster = {
     for(const j of this.queue){ this.queued.delete(j.key); this.settle(j.e); }
     this.queue = [];
     await DB.delPrefix('raster:');
-    this.index = {}; this.have = new Set(); this.budgetBytes = 0;
+    this.index = {}; this.have = new Set(); this.mem = new Map(); this.budgetBytes = 0;
     try{ await idbRun('readwrite', s => s.put(this.index, K.rasters)); }catch(err){}
     return true;
   }
@@ -13780,7 +13876,7 @@ const Raster = {
    the moment a score is opened. The viewer is laid out even while it's
    hidden, so the stage it measures is the one the pages will be shown on. */
 const Prep = {
-  queue:[], running:false, hold:false, task:null, timer:null,
+  queue:[], running:false, hold:false, tasks:new Set(), timer:null,
   add(id){
     if(!this.queue.includes(id)) this.queue.push(id);
     this.kick();
@@ -13792,7 +13888,7 @@ const Prep = {
   pause(){
     this.hold = true;
     clearTimeout(this.timer);
-    if(this.task){ try{ this.task.cancel(); }catch(err){} }
+    for(const t of this.tasks){ try{ t.cancel(); }catch(err){} }
   },
   resume(){
     this.hold = false;
@@ -13826,28 +13922,36 @@ const Prep = {
                        cleanup(){ return Promise.resolve(); }, destroy(){ PageRender.close(opened.key); } };
     else pdf = await pdfDoc(new Uint8Array(await blob.arrayBuffer()));
     try{
+      // several pages at once on the drawing threads; one at a time on the main thread
+      const limit = opened ? Math.max(1, PageRender.size) : 1;
+      const pending = new Set();
+      let interrupted = false;
       for(let n = 1; n <= pdf.numPages; n++){
-        if(this.hold) return false;
-        if(!Raster.wanted(id) || !Raster.usable()) return true;
+        if(this.hold || interrupted){ interrupted = true; break; }
+        if(!Raster.wanted(id) || !Raster.usable()) break;
         if(have.has(Raster.key(id, sk, n))) continue;
-        await Raster.drained();
+        if(!opened) await Raster.drained();
         await quietMoment();
-        if(this.hold || document.hidden) return false;
+        while(pending.size >= limit) await Promise.race(pending);
+        if(this.hold || document.hidden){ interrupted = true; break; }
         const task = drawPage(pdf, n, 1, sw, sh, true);
-        this.task = task;
-        let r;
-        try{ r = await task.promise; }
-        catch(err){
-          if(err && err.name === 'RenderingCancelledException') return false;
-          continue;                        // one bad page shouldn't stop the rest
-        }finally{
-          this.task = null;
-        }
-        const e = {canvas:r.src, fit:r.fit, w:r.w, h:r.h, sk, blob:r.blob};
-        Raster.save(id, n, e);
-        freeEntry(e);                      // memory lets go once it's written
-        if(n % 8 === 0){ try{ const r = pdf.cleanup(); if(r && r.catch) r.catch(()=>{}); }catch(err){} }
+        this.tasks.add(task);
+        const one = (async () => {
+          try{
+            const r = await task.promise;
+            const e = {canvas:r.src, fit:r.fit, w:r.w, h:r.h, sk, blob:r.blob};
+            Raster.save(id, n, e);
+            freeEntry(e);                      // memory lets go once it's written
+          }catch(err){
+            if(err && err.name === 'RenderingCancelledException') interrupted = true;
+            // otherwise one bad page shouldn't stop the rest
+          }finally{ this.tasks.delete(task); }
+        })();
+        pending.add(one); one.finally(() => pending.delete(one));
+        if(!opened && n % 8 === 0){ await one; try{ const r = pdf.cleanup(); if(r && r.catch) r.catch(()=>{}); }catch(err){} }
       }
+      await Promise.all(pending);
+      if(interrupted || this.hold) return false;
       await Raster.drained();
       return true;
     }finally{
@@ -13897,7 +14001,22 @@ function sizePageBox(w, h){
    page you tap to is the one being prepared, the turn simply waits for it to
    finish. Work is only cancelled when pdf.js is needed for something you are
    actually waiting on, and a draw that completes anyway is still kept. */
-let bgTimer = null, bgJob = null, lastNav = 0, warmCount = 0;
+let bgTimer = null, lastNav = 0, warmCount = 0;
+/* Every page being fetched or drawn, by page number. With the drawing
+   threads, several run at once and none of them holds up the main thread, so
+   a turn never cancels work that's under way: a page drawn for a tap you have
+   already tapped past is kept and saved. Without them (pdf.js drawing here),
+   it's one job at a time, as it always was. */
+const jobs = new Map();
+let liveJob = null;
+let navDir = 0, navStreak = 0;     // which way, and how many quick turns in a row
+
+function threaded(pdf){ return !!(pdf && PageRender.has(pdf.__rk)); }
+// one drawing and one waiting per thread; beyond that, work only queues up
+function drawLimit(){ return threaded(V.pdf) ? PageRender.size * 2 : 1; }
+// what each kind of draw is worth to the threads' queues
+const PRIO_LIVE = 3, PRIO_NEXT = 2, PRIO_NEAR = 1, PRIO_WARM = 0;
+function countJobs(kind){ let k = 0; for(const j of jobs.values()) if(j.kind === kind && !j.dead) k++; return k; }
 
 function schedulePrefetch(ms){
   clearTimeout(bgTimer);
@@ -13905,65 +14024,90 @@ function schedulePrefetch(ms){
 }
 function abortPrefetch(){
   clearTimeout(bgTimer);
-  const job = bgJob; bgJob = null;
-  if(job){
+  for(const job of jobs.values()){
     job.dead = true;
     if(job.task){ try{ job.task.cancel(); }catch(err){} }
   }
+  jobs.clear();
 }
-function nextBackgroundPage(sk){
-  const p = V.page, N = V.pdf.numPages;
-  // exactly the pages the cache will keep, in the order it values them
-  for(const n of cacheWindow().slice(1, cacheSlots())){
-    const e = V.cache.get(n);
-    if(!e || e.sk !== sk) return {n, near:true};
+// Room for one more draw: the draw furthest from where you are now gives way.
+function makeRoomForDraw(){
+  while(countJobs('draw') >= drawLimit()){
+    let far = null;
+    for(const j of jobs.values()) if(j.kind === 'draw' && !j.dead && !j.adopted &&
+      (!far || Math.abs(j.n - V.page) > Math.abs(far.n - V.page))) far = j;
+    if(!far) return;
+    far.dead = true;
+    if(far.task){ try{ far.task.cancel(); }catch(err){} }
+    jobs.delete(far.n);
   }
-  if(!WARM_WHOLE_SCORE || !usingRealWorker || !Raster.usable() || !Raster.wanted(V.id)) return null;
+}
+function nextWarmPage(sk){
+  const p = V.page, N = V.pdf.numPages;
+  if(!WARM_WHOLE_SCORE || !usingRealWorker || !Raster.usable() || !Raster.wanted(V.id)) return 0;
   // forward from here first, then back towards the start
   for(let i = 0; i < N; i++){
     const n = p + i <= N ? p + i : N - i;
+    if(jobs.has(n)) continue;
     // saved, or already on its way to being saved: nothing more to do
     if(Raster.has(n, sk) || Raster.queued.has(Raster.key(V.id, sk, n))) continue;
     const e = V.cache.get(n);
     if(e && e.sk === sk){ if(!e.saved) Raster.save(V.id, n, e); continue; }
-    return {n, near:false};
+    return n;
   }
-  return null;
+  return 0;
 }
 function runBackground(){
-  if(bgJob || !V.pdf || V.rendering || V.zoom !== 1 || V.exiting) return;
+  if(!V.pdf || V.zoom !== 1 || V.exiting) return;
+  const many = threaded(V.pdf);
+  if(!many && (V.rendering || jobs.size)) return;     // the reader's own draw goes first
   const sk = stageKey();
-  const next = nextBackgroundPage(sk);
-  if(!next){ sweepSoon(); return; }
-  if(!next.near){
-    const wait = WARM_DELAY - (nowMs() - lastNav);
-    if(wait > 0){ schedulePrefetch(wait); return; }
-    if(handsBusy()){ schedulePrefetch(WARM_DELAY); return; }
+  // exactly the pages the cache will keep, in the order it values them
+  for(const n of cacheWindow().slice(1, cacheSlots())){
+    const e = V.cache.get(n);
+    if((e && e.sk === sk) || jobs.has(n)) continue;
+    if(Raster.has(n, sk)){ if(countJobs('load') >= 4) continue; }
+    else if(countJobs('draw') >= drawLimit()) continue;
+    startJob(n, sk, true);
+    if(!many) return;
+  }
+  if(!many && jobs.size) return;
+  // then the rest of the score, once it's been left alone for a moment,
+  // leaving one thread free for whatever you turn to next
+  const wait = WARM_DELAY - (nowMs() - lastNav);
+  if(wait > 0){ schedulePrefetch(wait); return; }
+  if(handsBusy()){ schedulePrefetch(WARM_DELAY); return; }
+  const room = many ? PageRender.size - countJobs('draw') : 1;
+  let started = 0;
+  for(let k = 0; k < room; k++){
+    const n = nextWarmPage(sk);
+    if(!n) break;
     // a long warm-up otherwise accumulates pdf.js's document-wide caches
-    if(++warmCount % 8 === 0){
+    if(!many && ++warmCount % 8 === 0){
       try{ const r = V.pdf.cleanup(); if(r && r.catch) r.catch(()=>{}); }catch(err){}
     }
+    startJob(n, sk, false); started++;
   }
-  const job = startJob(next.n, sk, next.near);
-  job.promise.then(() => { if(!job.dead) schedulePrefetch(job.near ? 0 : 30); });
+  if(!started && !jobs.size) sweepSoon();
 }
-function startJob(n, sk, near){
-  const pdf = V.pdf, id = V.id;
-  const job = {n, sk, near, task:null, dead:false, adopted:false};
-  bgJob = job;
+function startJob(n, sk, near, live){
+  const pdf = V.pdf, id = V.id, many = threaded(pdf);
+  const job = {n, sk, near, task:null, dead:false, adopted:!!live, kind: Raster.has(n, sk) ? 'load' : 'draw'};
+  jobs.set(n, job);
   job.promise = (async () => {
     try{
-      // one warm page's pixels in memory at a time
-      if(!near) await Raster.drained();
+      // one warm page's pixels in memory at a time (the threads send JPEGs instead)
+      if(!near && !many) await Raster.drained();
       if(job.dead || pdf !== V.pdf) return null;
       // a warm page that got saved while this job waited needs nothing more:
       // loading it back would decode it only to let it go again
-      if(!near && Raster.has(n, sk)) return null;
+      if(!near && !job.adopted && Raster.has(n, sk)) return null;
       let e = Raster.has(n, sk) ? await Raster.load(id, sk, n) : null;
       if(!e){
-        // the reader's own render always goes first
-        if(job.dead || pdf !== V.pdf || (V.rendering && !job.adopted)) return null;
-        const task = drawPage(pdf, n, 1, stageW, stageH, true, () => job.adopted || job.dead);
+        job.kind = 'draw';
+        if(job.dead || pdf !== V.pdf || (!many && V.rendering && !job.adopted)) return null;
+        const prio = job.adopted ? PRIO_LIVE : !near ? PRIO_WARM : Math.abs(n - V.page) <= 2 ? PRIO_NEXT : PRIO_NEAR;
+        const task = drawPage(pdf, n, 1, stageW, stageH, true, () => job.adopted || job.dead, prio);
         job.task = task;
         let r;
         try{ r = await task.promise; }
@@ -13974,16 +14118,57 @@ function startJob(n, sk, near){
       // only a different document or screen shape makes it useless.
       if(pdf !== V.pdf || sk !== stageKey()){ freeEntry(e); return null; }
       Raster.save(id, n, e);
-      if(near || job.adopted || Math.abs(n - V.page) <= 3) putCache(n, e);
+      e.n = n;
+      showInPassing(n, e);
+      if(near || job.adopted || Math.abs(n - V.page) <= 3 || cacheWindow().includes(n)) putCache(n, e);
       else freeEntry(e);                          // saved; memory doesn't need it
       return e;
     }catch(err){
       return null;          // cancelled or failed: the live render covers it
     }finally{
-      if(bgJob === job) bgJob = null;
+      if(jobs.get(n) === job) jobs.delete(n);
+      if(!job.dead && pdf === V.pdf) schedulePrefetch(job.near ? 0 : 30);
     }
   })();
   return job;
+}
+
+/* Tapping faster than pages can be drawn, a page that lands on the way to the
+   one you're heading for is shown as it lands, so the score visibly keeps
+   moving instead of sitting on a blank sheet until the last tap's page is
+   ready. Its markings wait for the page you stop on. */
+let lastShownN = 0, passing = null;
+function showInPassing(n, e){
+  if(!V.rendering || V.zoom !== 1 || n === V.page || !navDir || !threaded(V.pdf)) return;
+  if(!e.canvas || !e.canvas.width) return;
+  // at most one page in passing per frame: the furthest along of those landed
+  if(passing && (navDir > 0 ? passing.n >= n : passing.n <= n)) return;
+  const first = !passing;
+  if(passing) letGoOfPassing(passing.e);
+  e.inPassing = true;
+  passing = {n, e};
+  if(first) requestAnimationFrame(paintInPassing);
+}
+function letGoOfPassing(e){ e.inPassing = false; if(e.freeAfterPass){ e.freeAfterPass = false; freeEntry(e); } }
+function paintInPassing(){
+  const p = passing; passing = null;
+  if(!p) return;
+  const {n, e} = p, from = lastShownN || (V.page - navDir);
+  const between = navDir > 0 ? (n > from && n < V.page) : (n < from && n > V.page);
+  const ok = V.rendering && V.zoom === 1 && navDir && between && e.canvas && e.canvas.width &&
+             shownPage !== V.page && applyEntry(e);
+  letGoOfPassing(e);
+  if(!ok) return;
+  centerPage();
+  ictx.setTransform(1,0,0,1,0,0);
+  ictx.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
+}
+// The page you were heading for is no longer wanted: on the threads it carries
+// on and is kept; drawn here, pdf.js is needed for the new page, so it stops.
+function supersedeLive(){
+  const j = liveJob; if(!j) return;
+  if(threaded(V.pdf)){ j.adopted = false; if(j.task && j.task.setPrio) j.task.setPrio(PRIO_NEAR); }
+  else { j.dead = true; if(j.task){ try{ j.task.cancel(); }catch(err){} } jobs.delete(j.n); }
 }
 
 /* ---------- the visible page ---------- */
@@ -13995,9 +14180,33 @@ function startJob(n, sk, near){
 function hideZoom(){
   for(const c of zoomCanvases){
     c.style.visibility = 'hidden';
-    if(c.width > 1){ c.width = 1; c.height = 1; }
+    emptyZoom(c);
   }
   zoomShown = null;
+}
+function emptyZoom(c){
+  if(c.__br){ if(c.__full){ c.__br.transferFromImageBitmap(null); c.__full = false; } }
+  else if(c.width > 1){ c.width = 1; c.height = 1; }
+}
+/* A zoomed page arrives from the drawing thread as a bitmap the size of the
+   zoom canvas. Handed over whole (a bitmap renderer takes ownership rather
+   than copying), a 5-megapixel zoom costs no copy and no second buffer. */
+function putZoomBitmap(c, src){
+  if(typeof src.close === 'function' && c.__br !== null){
+    if(!c.__br){ try{ c.__br = c.getContext('bitmaprenderer'); }catch(err){} if(!c.__br) c.__br = null; }
+    if(c.__br){
+      c.width = src.width; c.height = src.height;
+      c.__br.transferFromImageBitmap(src);
+      c.__full = true;
+      return;
+    }
+  }
+  c.width = src.width; c.height = src.height;
+  const zx = c.getContext('2d', {alpha:false});
+  if(!zx){ releaseSource(src); return; }      // stays at the stretched fit-size page
+  zx.setTransform(1,0,0,1,0,0);
+  zx.drawImage(src, 0, 0);
+  releaseSource(src);
 }
 function spareZoomCanvas(){ return zoomCanvases[0] === zoomShown ? zoomCanvases[1] : zoomCanvases[0]; }
 
@@ -14026,7 +14235,9 @@ function untilSuperseded(){ return new Promise(r => { wakeLive = r; }); }
 let blankTimer = null;
 function blankSoon(){
   if(blankTimer) return;
-  blankTimer = setTimeout(blankNow, 120);
+  // in a quick run of taps, pages landing on the way keep the sheet moving;
+  // a blank comes only if nothing at all has landed for a while
+  blankTimer = setTimeout(blankNow, navStreak >= 2 && threaded(V.pdf) ? 350 : 120);
 }
 function blankNow(){
     clearTimeout(blankTimer); blankTimer = null;
@@ -14057,62 +14268,42 @@ function applyEntry(e){
   pctx.setTransform(1,0,0,1,0,0);
   pctx.drawImage(e.canvas, 0, 0);
   hideZoom();
-  shownPage = e.n;
+  shownPage = e.n; lastShownN = e.n;
   unblank();
   return true;
 }
 
-/* Get page n at fit size, fastest route first: a background draw already under
-   way, then a saved image, then pdf.js. Returns null when superseded. */
+/* Get page n at fit size, fastest route first: a fetch or draw already under
+   way, then a saved image, then a draw. Returns null when superseded. */
 async function fetchForView(n, sk, pdf){
-  const job = bgJob;
-  if(job && job.n === n && job.sk === sk){
-    job.adopted = true;
-    await Promise.race([job.promise, untilSuperseded()]);
-    wakeLive = null;
-    if(pdf !== V.pdf) return null;
-    if(V.want !== null){ job.adopted = false; return null; }
-    const e = V.cache.get(n);
-    if(e && e.sk === sk) return e;
-    // it came to nothing (cancelled or failed): draw it here instead
-  }else if(job && job.task){
-    // pdf.js is busy with a page you aren't waiting for
-    abortPrefetch();
-  }
-
-  if(Raster.has(n, sk)){
-    const e = await Raster.load(V.id, sk, n);
-    if(e){
-      if(pdf !== V.pdf || sk !== stageKey()){ freeEntry(e); return null; }
-      putCache(n, e);
-      return e;
+  let job = jobs.get(n);
+  if(job && (job.sk !== sk || job.dead)) job = null;
+  if(!job){
+    if(!Raster.has(n, sk)){
+      if(V.want !== null) return null;
+      if(threaded(pdf)) makeRoomForDraw();
+      else abortPrefetch();                 // pdf.js is busy with a page you aren't waiting for
     }
+    job = startJob(n, sk, true, true);
+  }else if(!job.adopted && job.task && job.task.setPrio) job.task.setPrio(PRIO_LIVE);
+  job.adopted = true;
+  liveJob = job;
+  const e = await Promise.race([job.promise, untilSuperseded()]);
+  wakeLive = null;
+  if(liveJob === job) liveJob = null;
+  if(pdf !== V.pdf) return null;
+  if(V.want !== null){ supersedeLiveJob(job); return null; }
+  if(e && e.sk === sk && e.canvas && e.canvas.width){
+    if(V.cache.get(n) !== e) putCache(n, e);
+    return e;
   }
-
-  if(V.want !== null) return null;
-  const task = drawPage(pdf, n, 1);
-  liveTask = task;
-  let r;
-  try{ r = await task.promise; }
-  catch(err){
-    if(err && err.name === 'RenderingCancelledException'){
-      // cancelled with nowhere newer to go: ask for this page again
-      if(V.want === null) V.want = V.page;
-      return null;
-    }
-    throw err;
-  }finally{
-    /* Whatever became of the render, its page has been released (here, or on
-       the drawing thread): every abandoned page of a fast tap-through staying
-       resident is how a few seconds of tapping once reached gigabytes. */
-    liveTask = null;
-  }
-  if(pdf !== V.pdf || sk !== stageKey()){ releaseSource(r.src); return null; }
-  // Finished is finished: even if you've already tapped on, keep it.
-  const e = {canvas:r.src, fit:r.fit, w:r.w, h:r.h, sk, blob:r.blob};
-  Raster.save(V.id, n, e);
-  putCache(n, e);
-  return e;
+  // called off with nowhere newer to go: ask for this page again
+  if(job.dead){ if(V.want === null) V.want = V.page; return null; }
+  throw new Error('page ' + n + ' could not be drawn');
+}
+function supersedeLiveJob(job){
+  if(threaded(V.pdf)){ job.adopted = false; if(job.task && job.task.setPrio) job.task.setPrio(PRIO_NEAR); }
+  else if(!job.dead){ job.dead = true; if(job.task){ try{ job.task.cancel(); }catch(err){} } if(jobs.get(job.n) === job) jobs.delete(job.n); }
 }
 
 async function renderPage(keepPan){
@@ -14124,6 +14315,7 @@ async function renderPage(keepPan){
   if(V.rendering){
     V.want = V.page;
     if(liveTask){ try{ liveTask.cancel(); }catch(err){} }
+    supersedeLive();
     nudgeLive();
     return;
   }
@@ -14149,8 +14341,8 @@ async function renderPage(keepPan){
         if(!applyEntry(e)){ V.want = V.page; continue; }
       }else{
         // zoomed: pdf.js is needed now, for this page, at this scale
-        if(bgJob) abortPrefetch();
-        const task = drawPage(pdf, target, V.zoom, stageW, stageH, false);
+        if(!threaded(pdf) && jobs.size) abortPrefetch();
+        const task = drawPage(pdf, target, V.zoom, stageW, stageH, false, null, PRIO_LIVE);
         liveTask = task;
         let cancelled = false, r = null;
         try{ r = await task.promise; }
@@ -14170,18 +14362,14 @@ async function renderPage(keepPan){
         // into the hidden zoom canvas, shown in one step below
         const c = spareZoomCanvas();
         c.style.visibility = 'hidden';
-        c.width = r.src.width; c.height = r.src.height;
-        const zx = c.getContext('2d', {alpha:false});
-        zx.setTransform(1,0,0,1,0,0);
-        zx.drawImage(r.src, 0, 0);
-        releaseSource(r.src);
+        putZoomBitmap(c, r.src);
         // Show the crisp page in one step, over the stretched fit-size one.
         V.renderW = g.w; V.renderH = g.h;
         sizePageBox(g.w, g.h);
         c.style.visibility = 'visible';
         const prev = zoomShown;
         zoomShown = c;
-        if(prev && prev !== c){ prev.style.visibility = 'hidden'; prev.width = 1; prev.height = 1; }
+        if(prev && prev !== c){ prev.style.visibility = 'hidden'; emptyZoom(prev); }
         shownPage = target;
         unblank();
       }
@@ -14912,9 +15100,11 @@ function goPage(n, silent, fromSwipe){
   if(n === V.page) return false;
   if(ghostFor === V.page) ghostFor = 0;
   if(V.dirty) saveInk();
+  const t = nowMs(), d = Math.sign(n - V.page);
+  if(d === navDir && t - lastNav < 700) navStreak++; else { navDir = d; navStreak = 1; }
   V.page = n; V.zoom = 1;
   if(V.doc && V.doc.page !== n){ V.doc.page = n; saveIndexSoon(); }
-  lastNav = nowMs();
+  lastNav = t;
   ptActivity();
   setPageLabel(n, V.pdf.numPages);
   if(V.markup) showPageChip(`${n} / ${V.pdf.numPages}`);
@@ -14925,6 +15115,7 @@ function goPage(n, silent, fromSwipe){
     if(V.rendering){
       V.want = n;
       if(liveTask){ try{ liveTask.cancel(); }catch(err){} }
+      supersedeLive();
       nudgeLive();
     }
     // the whole point: a cached neighbour is painted in this tick, no awaits
