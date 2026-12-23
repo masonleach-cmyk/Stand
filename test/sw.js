@@ -2,7 +2,7 @@
 // It shares a web address with the everyday Stand, so it only ever reads and
 // clears caches whose names start with 'stand-test-'.
 // Bump CACHE when you change any file, or browsers will keep serving the old one.
-const CACHE = 'stand-test-v1';
+const CACHE = 'stand-test-v2';
 
 // The composer prose that used to live inline in index.html now ships as its
 // own file per composer, fetched lazily. Listed here too so the very first
@@ -19,6 +19,7 @@ const SHELL = [
   './',
   './index.html',
   './manifest.webmanifest',
+  './pdf.worker.min.js',
   './icon-192.png',
   './icon-512.png',
   './apple-touch-icon.png',
