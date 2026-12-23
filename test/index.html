@@ -32,9 +32,9 @@ try{
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" href="icon-192.png">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" onerror="window.__loadFail='the PDF engine'"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js" onerror="window.__loadFail=(window.__loadFail?window.__loadFail+' and the PDF parser':'the PDF parser')"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" onerror="window.__loadFail=(window.__loadFail?window.__loadFail+' and the PDF editor':'the PDF editor')"></script>
+<script src="pdf.min.js" onerror="window.__loadFail='the PDF engine'"></script>
+<script src="pdf.worker.min.js" onerror="window.__loadFail=(window.__loadFail?window.__loadFail+' and the PDF parser':'the PDF parser')"></script>
+<script src="pdf-lib.min.js" onerror="window.__loadFail=(window.__loadFail?window.__loadFail+' and the PDF editor':'the PDF editor')"></script>
 <style>
 :root{
   --slate:#1B2029;
@@ -4197,7 +4197,8 @@ input.doomed{border-color:color-mix(in srgb,var(--red) 70%,transparent) !importa
       <button type="button" data-lab="apple" aria-pressed="false">Apple</button>
     </div>
     <p class="labp" id="labWhy"></p>
-    <p class="labp">Switching redraws this score. Today is what your everyday Stand does.</p>
+    <p class="labp">Switching redraws this score. </p>
+    <p class="labp" id="labThr"></p>
     <button type="button" id="labGo">Compare all three</button>
     <div id="labOut"></div>
   </div>
@@ -4560,8 +4561,8 @@ function showStartupError(msg){
   $('#startupError').style.display = 'block';
 }
 
-const PDFJS_WORKER_URL = 'pdf.worker.min.js';   // pdf.js 3.11.174, as published
-const PDFJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+const PDFJS_WORKER_URL = 'pdf.worker.min.js';
+const PDFJS_URL = 'pdf.min.js';
 let usingRealWorker = false;
 let pdfWorkerCode = '';
 
@@ -22192,7 +22193,7 @@ function registerServiceWorker(){
             image, which Safari draws with Apple's own PDF code. If that fails
             or comes out empty, the page is drawn the "today" way and says so.
    ======================================================================= */
-const LAB_BUILD = 'test 2';
+const LAB_BUILD = 'test 3';
 const LAB_NAMES = {today:'Today', shrink:'Shrink first', apple:'Apple'};
 const LAB_SPLIT_SRC = `
 const {PDFDocument, PDFName, PDFDict, PDFArray} = self.PDFLib;
@@ -22233,7 +22234,7 @@ const Apple = {
   KEEP:3,                                   // one-page PDFs kept ready per score
   async worker(){
     if(!this.code){
-      const lib = await (await fetch('https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js')).text();
+      const lib = await (await fetch('pdf-lib.min.js')).text();
       this.code = URL.createObjectURL(new Blob([lib, '\n;\n', LAB_SPLIT_SRC], {type:'text/javascript'}));
     }
     return new Worker(this.code);
@@ -22391,6 +22392,7 @@ const Lab = {
   sync(){
     for(const b of document.querySelectorAll('#labSeg button')) b.setAttribute('aria-pressed', String(b.dataset.lab === this.mode));
     const w = $('#labWhy');
+    $('#labThr').textContent = PageRender.size ? 'Background drawing is on.' : 'Background drawing is off, so pages are drawn the slow way.';
     w.textContent = this.mode === 'apple' && Apple.fails ? 'Apple’s drawing didn’t work here: ' + Apple.why + '. Pages are drawn as today instead.'
       : this.mode === 'shrink' && !this.shrinkOk ? 'Shrink first couldn’t be switched on here, so pages are drawn as today.' : '';
     this.pill();

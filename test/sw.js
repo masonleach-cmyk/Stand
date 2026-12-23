@@ -2,7 +2,7 @@
 // It shares a web address with the everyday Stand, so it only ever reads and
 // clears caches whose names start with 'stand-test-'.
 // Bump CACHE when you change any file, or browsers will keep serving the old one.
-const CACHE = 'stand-test-v2';
+const CACHE = 'stand-test-v3';
 
 // The composer prose that used to live inline in index.html now ships as its
 // own file per composer, fetched lazily. Listed here too so the very first
@@ -19,13 +19,12 @@ const SHELL = [
   './',
   './index.html',
   './manifest.webmanifest',
-  './pdf.worker.min.js',
   './icon-192.png',
   './icon-512.png',
   './apple-touch-icon.png',
-  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js',
-  'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js',
-  'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js',
+  './pdf.min.js',
+  './pdf.worker.min.js',
+  './pdf-lib.min.js',
   ...WORK_DETAILS_FILES
 ];
 
@@ -56,7 +55,7 @@ self.addEventListener('fetch', e => {
     const own = await caches.open(CACHE);
     const cached = await own.match(req, { ignoreVary: true });
     const fetching = fetch(req).then(res => {
-      if (res && (res.ok || res.type === 'opaque')) {
+      if (res && res.ok) {
         const copy = res.clone();
         own.put(req, copy).catch(() => {});
       }
