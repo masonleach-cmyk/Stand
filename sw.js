@@ -1,6 +1,6 @@
 // Stand — offline cache.
 // Bump CACHE when you change any file, or browsers will keep serving the old one.
-const CACHE = 'stand-v123';
+const CACHE = 'stand-v125';
 
 // The composer prose that used to live inline in index.html now ships as its
 // own file per composer, fetched lazily. Listed here too so the very first
@@ -30,7 +30,7 @@ self.addEventListener('install', e => {
   e.waitUntil((async () => {
     const c = await caches.open(CACHE);
     // Cache entries one at a time so a single failure doesn't abort the install.
-    await Promise.all(SHELL.map(u => c.add(u).catch(err => console.warn('skip', u, err))));
+    await Promise.all(SHELL.map(u => c.add(new Request(u, { cache: 'reload' })).catch(err => console.warn('skip', u, err))));
     self.skipWaiting();
   })());
 });
@@ -38,7 +38,7 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)));
+    await Promise.all(keys.filter(k => k.startsWith('stand-v') && k !== CACHE).map(k => caches.delete(k)));
     await self.clients.claim();
   })());
 });
