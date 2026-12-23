@@ -32,9 +32,9 @@ try{
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" href="icon-192.png">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" onerror="window.__loadFail='the PDF engine'"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js" onerror="window.__loadFail=(window.__loadFail?window.__loadFail+' and the PDF parser':'the PDF parser')"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js" onerror="window.__loadFail=(window.__loadFail?window.__loadFail+' and the PDF editor':'the PDF editor')"></script>
+<script src="pdf.min.js" onerror="window.__loadFail='the PDF engine'"></script>
+<script src="pdf.worker.min.js" onerror="window.__loadFail=(window.__loadFail?window.__loadFail+' and the PDF parser':'the PDF parser')"></script>
+<script src="pdf-lib.min.js" onerror="window.__loadFail=(window.__loadFail?window.__loadFail+' and the PDF editor':'the PDF editor')"></script>
 <style>
 :root{
   --slate:#1B2029;
@@ -906,7 +906,7 @@ html{overscroll-behavior:none}
    A small round button floating at the bottom of the screen, under your
    thumb, whenever you're inside a folder. Pick up a piece and it opens out
    into a wide drop bar naming where the piece would go. */
-.fexit{position:absolute;z-index:12;left:calc(max(0px,(100% - 860px) / 2) + 18px);bottom:calc(env(safe-area-inset-bottom,0px) + 16px);
+.fexit{position:absolute;z-index:12;left:calc(max(0px,(100% - 860px) / 2) + 18px);bottom:calc(var(--safe-b) + 16px);
   width:48px;height:48px;border-radius:24px;display:flex;align-items:center;gap:10px;padding:0 0 0 14px;overflow:hidden;
   color:var(--pencil-hi);background:color-mix(in srgb,var(--slate-2) 84%,transparent);
   -webkit-backdrop-filter:blur(16px) saturate(1.4);backdrop-filter:blur(16px) saturate(1.4);
@@ -926,7 +926,7 @@ html{overscroll-behavior:none}
 .fexit.drop .lbl{opacity:1;transition-delay:.12s}
 .fexit.drop.hot{background:var(--pencil);border-style:solid;border-color:var(--pencil);color:#fff;transform:scale(1.02)}
 #library.exitright .fexit{left:auto;right:calc(max(0px,(100% - 860px) / 2) + 18px)}
-#library.infolder #clList{padding-bottom:calc(env(safe-area-inset-bottom,0px) + 92px)}
+#library.infolder #clList{padding-bottom:calc(var(--safe-b) + 92px)}
 .btn.foadd{display:flex;align-items:center;justify-content:center;gap:8px;width:100%;margin:0 0 14px}
 .btn.foadd[hidden]{display:none}
 #library.falways .fview{display:none}
@@ -1453,7 +1453,7 @@ mark.hl{background:none;color:var(--pencil-hi);font-weight:600}
 .ap-tile .nm{font-size:13px;color:var(--text-dim);padding-left:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ap-tile.on .ap-mini{box-shadow:inset 0 0 0 1px rgba(128,128,128,.28),0 0 0 2px var(--slate),0 0 0 4px var(--pencil-hi)}
 .ap-tile.on .nm{color:var(--text);font-weight:600}
-.ap-foot{flex:none;padding:14px 20px calc(env(safe-area-inset-bottom,0px) + 16px);background:var(--slate-2);border-top:1px solid var(--line)}
+.ap-foot{flex:none;padding:14px 20px calc(var(--safe-b) + 16px);background:var(--slate-2);border-top:1px solid var(--line)}
 .ap-foot-t{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;color:var(--text-faint);margin-bottom:12px}
 .ap-acc-nm{color:var(--text);font-size:14px;text-transform:capitalize}
 .ap-accs{display:flex;justify-content:space-between;gap:10px}
@@ -4523,8 +4523,12 @@ function showStartupError(msg){
   $('#startupError').style.display = 'block';
 }
 
-const PDFJS_WORKER_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-const PDFJS_URL = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+/* The PDF libraries sit beside this page rather than on another site: the
+   offline cache can only keep unreadable copies of another site's scripts, and
+   the drawing threads, which read them as text, then couldn't start. */
+const PDFLIB_URL = 'pdf-lib.min.js';
+const PDFJS_WORKER_URL = 'pdf.worker.min.js';
+const PDFJS_URL = 'pdf.min.js';
 let usingRealWorker = false;
 let pdfWorkerCode = '';
 
@@ -4698,6 +4702,7 @@ const PageRender = {
      second to draw even off the main thread, so one thread alone can't keep
      ahead of fast tapping; two or three draw pages side by side. */
   ws:[], ok:false, size:0, seq:0, calls:new Map(), docs:0, opened:new Map(),
+  waiting:new Map(), counts:new Map(),        // scores not opened here yet; page counts of those that are
   async init(){
     if(!usingRealWorker || !pdfWorkerCode || typeof OffscreenCanvas === 'undefined') return false;
     try{
@@ -4752,10 +4757,35 @@ const PageRender = {
     });
     return {id, promise};
   },
-  // Opens a copy of the score on every drawing thread. Returns {key, numPages}, or null.
+  /* Returns {key, numPages}, or null. While pages are drawn Apple's way the
+     threads are only a safety net, and a copy of a big score on each of them is
+     a lot of memory to keep for that: they open it when it's first needed, and
+     numPages is null until then. */
   async open(blob){
     if(!this.ok) return null;
     const key = 'd' + (++this.docs);
+    this.waiting.set(key, {blob, p:null});
+    Apple.add(key, blob);
+    if(Pages.apple()) return {key, numPages:null};
+    if(await this.ensure(key)) return {key, numPages:this.counts.get(key)};
+    this.close(key);
+    return null;
+  },
+  // Resolves true once the score is open on the threads.
+  ensure(key){
+    const w = this.waiting.get(key);
+    if(!w) return Promise.resolve(this.opened.has(key));
+    if(!w.p) w.p = this.load(key, w.blob).then(n => {
+      if(!this.waiting.has(key)){ if(n) this.close(key); return false; }    // closed meanwhile
+      if(!n){ w.p = null; return false; }
+      this.waiting.delete(key); this.counts.set(key, n);
+      return true;
+    }).catch(() => { w.p = null; return false; });
+    return w.p;
+  },
+  // Opens a copy of the score on every drawing thread; gives its page count, or 0.
+  async load(key, blob){
+    if(!this.ok) return 0;
     const buf = await blob.arrayBuffer();
     const ws = this.ws.slice();
     const rs = await Promise.all(ws.map((w, i) => {
@@ -4764,15 +4794,16 @@ const PageRender = {
     }));
     const good = ws.filter((w, i) => rs[i].ok);
     ws.forEach((w, i) => { if(!rs[i].ok) this.send(w, {cmd:'close', key}); });
-    if(!good.length) return null;
+    if(!good.length) return 0;
     this.opened.set(key, good);
-    return {key, numPages: rs[ws.indexOf(good[0])].numPages};
+    return rs[ws.indexOf(good[0])].numPages;
   },
   close(key){
     for(const w of (this.opened.get(key) || [])) if(this.ws.includes(w)) this.send(w, {cmd:'close', key});
-    this.opened.delete(key);
+    this.opened.delete(key); this.waiting.delete(key); this.counts.delete(key);
+    Apple.drop(key);
   },
-  has(key){ return !!key && (this.opened.get(key) || []).some(w => this.ws.includes(w)); },
+  has(key){ return !!key && (this.waiting.has(key) || (this.opened.get(key) || []).some(w => this.ws.includes(w))); },
   /* Draw page n into a bitmap, on whichever thread holding the score is least
      busy. Returns {task, promise} shaped like a pdf.js render task, so callers
      cancel it the same way; the promise resolves with {src, fit, w, h, blob}
@@ -4795,14 +4826,384 @@ const PageRender = {
   }
 };
 
-/* Draw a page at fit size (zoom 1) or zoomed, on the drawing thread when the
-   score is open there, otherwise with pdf.js here as before. Same contract
-   either way: {task, promise}, the promise giving {src, fit, w, h, blob}. A
+/* =======================================================================
+   Pages drawn with Apple's own PDF code
+
+   Safari can show a PDF file as if it were a picture, and it draws that
+   picture with the same compiled code the Files app uses: a 300 dpi scan
+   that pdf.js needs over half a second for takes well under a tenth. So each
+   page is cut out as a one-page PDF (in a worker), handed to Safari as an
+   image and drawn once at the size it's needed.
+
+   The one drawback is that this drawing happens on the main thread and can't
+   be paused, so a tap that lands during it waits a moment. That is why pages
+   are drawn strictly one at a time, never while a finger is down, and pages
+   nobody has asked for yet only once the screen has been left alone.
+
+   Where a browser can't do it, a file can't be cut up, or a page comes out
+   empty, the drawing threads above draw the page as they always did.
+   ======================================================================= */
+const CUTTER_SRC = `
+const {PDFDocument, PDFName, PDFDict, PDFArray} = self.PDFLib;
+let doc = null;
+self.onmessage = async ev => {
+  const m = ev.data;
+  try{
+    if(m.cmd === 'open'){
+      doc = await PDFDocument.load(m.data, {updateMetadata:false, parseSpeed:Infinity});
+      self.postMessage({id:m.id, ok:true, pages:doc.getPageCount()});
+    }else if(m.cmd === 'page'){
+      const src = doc.getPage(m.n - 1), node = src.node;
+      // links to other pages would drag those pages along
+      const an = node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+      if(an) for(let i = an.size() - 1; i >= 0; i--){
+        const a = an.lookupMaybe(i, PDFDict), st = a && a.lookup(PDFName.of('Subtype'));
+        if(!a || String(st) === '/Link' || String(st) === '/Popup') an.remove(i);
+      }
+      for(const k of ['B', 'AA', 'StructParents']) node.delete(PDFName.of(k));
+      const c = src.getCropBox(), md = src.getMediaBox();
+      let w = Math.min(c.x + c.width, md.x + md.width) - Math.max(c.x, md.x);
+      let h = Math.min(c.y + c.height, md.y + md.height) - Math.max(c.y, md.y);
+      if(!(w > 0 && h > 0)){ w = md.width; h = md.height; }
+      if(((src.getRotation().angle % 180) + 180) % 180 === 90) [w, h] = [h, w];
+      const one = await PDFDocument.create({updateMetadata:false});
+      const [pg] = await one.copyPages(doc, [m.n - 1]);
+      one.addPage(pg);
+      const bytes = await one.save({useObjectStreams:false, addDefaultPage:false, updateFieldAppearances:false});
+      self.postMessage({id:m.id, ok:true, bytes, w, h}, [bytes.buffer]);
+    }
+  }catch(err){ self.postMessage({id:m.id, ok:false, msg:String(err && err.message || err)}); }
+};
+`;
+/* Looks a finished page over (is there any ink on it at all?) and makes the
+   JPEG that gets saved, away from the main thread. For a page someone is
+   waiting for, the page goes back first and its JPEG follows. */
+const CHECKER_SRC = `
+self.onmessage = async ev => {
+  const m = ev.data, bmp = m.bmp;
+  try{
+    const s = new OffscreenCanvas(160, 208), x = s.getContext('2d', {alpha:false, willReadFrequently:true});
+    x.fillStyle = '#fff'; x.fillRect(0, 0, 160, 208);
+    x.imageSmoothingQuality = 'high';
+    x.drawImage(bmp, 0, 0, 160, 208);
+    const a = x.getImageData(0, 0, 160, 208).data;
+    let lo = 255;
+    for(let i = 0; i < a.length; i += 4) if(a[i] < lo) lo = a[i];
+    let c = null, blob = null;
+    if(m.jpeg){
+      c = new OffscreenCanvas(bmp.width, bmp.height);
+      c.getContext('2d', {alpha:false}).drawImage(bmp, 0, 0);
+      if(!m.early) blob = await c.convertToBlob({type:'image/jpeg', quality:m.q});
+    }
+    self.postMessage({id:m.id, ok:true, bmp, blank:lo > 240, blob}, [bmp]);
+    if(m.early){
+      if(c) blob = await c.convertToBlob({type:'image/jpeg', quality:m.q}).catch(() => null);
+      self.postMessage({id:m.id, late:true, blob});
+    }
+    if(c){ c.width = 0; c.height = 0; }
+  }catch(err){ self.postMessage({id:m.id, ok:false, msg:String(err && err.message || err)}); }
+};
+`;
+const calledOff = () => { const e = new Error('cancelled'); e.name = 'RenderingCancelledException'; return e; };
+/* Gives up on something after a while. Counted in ticks, so the time an iPhone
+   spends asleep in the middle doesn't count. */
+function within(ms, what, promise){
+  return new Promise((res, rej) => {
+    let left = Math.ceil(ms / 250);
+    const t = setInterval(() => { if(--left <= 0){ clearInterval(t); rej(new Error(what)); } }, 250);
+    promise.then(v => { clearInterval(t); res(v); }, e => { clearInterval(t); rej(e); });
+  });
+}
+
+/* When was the screen last touched, and is a finger on it now? */
+const Hands = {
+  down:new Set(), last:-1e9,
+  since(){ return nowMs() - this.last; },
+  watch(){
+    const o = {capture:true, passive:true}, on = (t, f) => window.addEventListener(t, f, o);
+    on('pointerdown', e => { this.down.add(e.pointerId); this.last = nowMs(); });
+    on('pointermove', () => { if(this.down.size) this.last = nowMs(); });
+    for(const t of ['pointerup', 'pointercancel']) on(t, e => { this.down.delete(e.pointerId); this.last = nowMs(); });
+    // iOS now and then keeps a pointerup to itself; the touch list doesn't lie
+    for(const t of ['touchend', 'touchcancel']) on(t, e => { if(!e.touches.length) this.down.clear(); this.last = nowMs(); });
+    on('scroll', () => { this.last = nowMs(); });
+    document.addEventListener('visibilitychange', () => { this.down.clear(); });
+  }
+};
+Hands.watch();
+
+const ZOOM_PAGE_PIXELS = 8.6e6;     // a zoomed page: every dot of a letter-size 300 dpi scan
+const Apple = {
+  ok:false, off:'', why:'', fails:0,
+  docs:new Map(), queue:[], busy:false, seq:0, hold:60, lastDraw:-1e9,
+  code:null, checker:null, checks:new Map(),
+
+  /* One small black square, drawn the same way as a page will be: does this
+     browser show a PDF as an image at all? */
+  async probe(){
+    try{
+      const parts = ['<</Type/Catalog/Pages 2 0 R>>', '<</Type/Pages/Kids[3 0 R]/Count 1>>',
+        '<</Type/Page/Parent 2 0 R/MediaBox[0 0 40 40]/Contents 4 0 R/Resources<<>>>>',
+        '<</Length 24>>stream\n0 0 0 rg 10 10 20 20 re f\nendstream'];
+      parts[3] = parts[3].replace('24', String('0 0 0 rg 10 10 20 20 re f'.length));
+      let pdf = '%PDF-1.4\n'; const at = [];
+      parts.forEach((p, i) => { at.push(pdf.length); pdf += (i + 1) + ' 0 obj' + p + 'endobj\n'; });
+      const x = pdf.length;
+      pdf += 'xref\n0 5\n0000000000 65535 f \n' + at.map(a => String(a).padStart(10, '0') + ' 00000 n \n').join('') +
+             'trailer<</Size 5/Root 1 0 R>>\nstartxref\n' + x + '\n%%EOF\n';
+      const p = await this.load(new Blob([pdf], {type:'application/pdf'}));
+      try{
+        const c = new OffscreenCanvas(40, 40), cx = c.getContext('2d', {alpha:false});
+        cx.fillStyle = '#fff'; cx.fillRect(0, 0, 40, 40);
+        cx.drawImage(p.img, 0, 0, 40, 40);
+        const a = cx.getImageData(20, 20, 1, 1).data, b = cx.getImageData(3, 3, 1, 1).data;
+        this.ok = a[0] < 60 && b[0] > 200;
+        if(!this.ok) this.why = 'the trial page came out wrong';
+      }finally{ this.letGo(p); }
+    }catch(err){ this.ok = false; this.why = err.message; }
+    return this.ok;
+  },
+
+  // ---- scores
+  add(key, blob){
+    this.docs.set(key, {blob, ready:null, w:null, count:0, expect:0, failed:false, calls:new Map(),
+                        kept:null, bad:new Set(), empty:new Set()});
+  },
+  drop(key){
+    const d = this.docs.get(key); if(!d) return;
+    this.docs.delete(key);
+    if(d.w) d.w.terminate();
+    for(const c of d.calls.values()) c({ok:false, msg:'closed'});
+    this.keep(d, null);
+  },
+  takes(key){ const d = this.docs.get(key); return !!d && !d.failed; },
+  ask(d, m, t){
+    return new Promise(res => { const id = ++this.seq; d.calls.set(id, res); d.w.postMessage(Object.assign({id}, m), t || []); });
+  },
+  open(key){
+    const d = this.docs.get(key);
+    if(!d) return Promise.reject(calledOff());
+    if(!d.ready) d.ready = (async () => {
+      if(!this.code){
+        const lib = await (await fetch(PDFLIB_URL)).text();
+        this.code = URL.createObjectURL(new Blob([lib, '\n;\n', CUTTER_SRC], {type:'text/javascript'}));
+      }
+      const data = await d.blob.arrayBuffer();
+      if(this.docs.get(key) !== d) throw calledOff();
+      d.w = new Worker(this.code);
+      d.w.onmessage = ev => { const c = d.calls.get(ev.data.id); d.calls.delete(ev.data.id); if(c) c(ev.data); };
+      d.w.onerror = () => { d.failed = true; for(const c of d.calls.values()) c({ok:false, msg:'stopped'}); d.calls.clear(); };
+      const r = await this.ask(d, {cmd:'open', data}, [data]);
+      if(this.docs.get(key) !== d) throw calledOff();
+      if(!r.ok || (d.expect && d.expect !== r.pages)){
+        d.failed = true;                      // this file is drawn the other way from now on
+        d.w.terminate();
+        throw new Error(/encrypt/i.test(r.msg) ? 'this PDF is locked' : 'this PDF couldn’t be cut into pages');
+      }
+      d.count = r.pages; d.blob = null;
+      return d;
+    })();
+    return d.ready;
+  },
+
+  // ---- one-page images
+  async load(blob){
+    const url = URL.createObjectURL(blob), img = new Image();
+    try{
+      await within(6000, 'the browser never loaded the page', new Promise((res, rej) => {
+        img.onload = () => res();
+        img.onerror = () => rej(new Error('this browser can’t show a PDF as an image'));
+        img.src = url;
+      }));
+      return {img, url};
+    }catch(err){ this.letGo({img, url}); throw err; }
+  },
+  // an image Safari has drawn from holds on to a picture of it, so it's emptied by hand
+  letGo(p){ p.img.onload = p.img.onerror = null; p.img.removeAttribute('src'); URL.revokeObjectURL(p.url); },
+  // only the page being looked at stays ready, for zooming in
+  keep(d, p){ if(d.kept && d.kept !== p) this.letGo(d.kept); d.kept = p; },
+  async image(d, n){
+    if(d.kept && d.kept.n === n) return d.kept;
+    const r = await this.ask(d, {cmd:'page', n});
+    if(!r.ok) throw r.msg === 'closed' ? calledOff() : new Error('page ' + n + ' couldn’t be cut out');
+    const p = await this.load(new Blob([r.bytes], {type:'application/pdf'}));
+    if(p.img.naturalWidth && p.img.naturalHeight &&
+       Math.abs(p.img.naturalWidth / p.img.naturalHeight - r.w / r.h) > 0.03 * (r.w / r.h)){
+      this.letGo(p); throw new Error('the page came back in a different shape');
+    }
+    return Object.assign(p, {n, w:r.w, h:r.h});
+  },
+
+  // ---- drawing, one page at a time
+  /* Is this a good moment to hold up the main thread for this page? */
+  calm(j){
+    if(j.now) return true;
+    const s = Hands.since(), finger = Hands.down.size > 0;
+    if(j.prio >= PRIO_LIVE) return !finger || s > 400;       // the page you're waiting for
+    if(finger) return false;
+    if(!V.pdf) return s > 400 && nowMs() - this.lastDraw > 60;           // in the library
+    if(V.markup || pinch || swipe || panning || viewAnim) return j.prio > PRIO_WARM && s > 900;
+    if(j.prio > PRIO_WARM) return s > 120;                   // the pages next to it
+    return s > 900 && !handsBusy() && nowMs() - this.lastDraw > Math.max(250, this.hold * 4);
+  },
+  best(){
+    this.queue = this.queue.filter(j => { if(j.dead) this.end(j, calledOff()); return !j.dead; });
+    return this.queue.length ? this.queue.reduce((a, b) => b.prio > a.prio || (b.prio === a.prio && b.seq > a.seq) ? b : a) : null;
+  },
+  end(j, err, r){
+    if(j.p){ const d = this.docs.get(j.key); if(!d || d.kept !== j.p) this.letGo(j.p); j.p = null; }
+    if(err) j.rej(err); else j.res(r);
+  },
+  // same contract as PageRender.draw. now: don't wait for a calm moment; full: with its JPEG
+  draw(key, n, zoom, sw, sh, jpeg, prio = 0, {now = false, full = false} = {}){
+    const j = {key, n, zoom, sw, sh, jpeg, prio, now, full, seq:++this.seq, dead:false, p:null};
+    const task = { cancel(){ j.dead = true; }, setPrio(p){ j.prio = p; j.seq = ++Apple.seq; } };
+    task.promise = new Promise((res, rej) => { j.res = res; j.rej = rej; });
+    this.queue.push(j);
+    this.pump();
+    return task;
+  },
+  async pump(){
+    if(this.busy) return;
+    this.busy = true;
+    try{
+      let j;
+      while((j = this.best())){
+        this.queue.splice(this.queue.indexOf(j), 1);
+        try{
+          const r = await this.one(j);
+          if(r) this.end(j, null, r);
+          else this.queue.push(j);                // something more urgent came along
+        }catch(err){ this.end(j, err); }
+        await new Promise(r => setTimeout(r, 0));   // let waiting taps in between two pages
+      }
+    }finally{ this.busy = false; }
+  },
+  async one(j){
+    const t0 = nowMs(), d = await this.open(j.key);
+    if(j.dead) throw calledOff();
+    if(!j.p) j.p = await this.image(d, j.n);
+    const p = j.p;
+    const fit = Math.min(j.sw / p.w, j.sh / p.h), css = fit * j.zoom;
+    const w = Math.floor(p.w * css), h = Math.floor(p.h * css);
+    // zoomed in, the page may use every dot the screen has
+    let dp = j.zoom > 1 ? Math.min(window.devicePixelRatio || 1, 3) : dprCap();
+    const most = j.zoom > 1 ? ZOOM_PAGE_PIXELS : MAX_PAGE_PIXELS, px = w * h * dp * dp;
+    if(px > most) dp *= Math.sqrt(most / px);
+    const bw = Math.max(1, Math.floor(w * dp)), bh = Math.max(1, Math.floor(h * dp));
+    for(;;){
+      if(j.dead || !this.docs.has(j.key)) throw calledOff();
+      if(this.queue.some(q => !q.dead && q.prio > j.prio)) return null;
+      if(this.calm(j)) break;
+      await new Promise(r => setTimeout(r, 30));
+    }
+    const live = j.prio >= PRIO_LIVE;
+    const t1 = nowMs();
+    const c = new OffscreenCanvas(bw, bh), x = c.getContext('2d', {alpha:false});
+    x.fillStyle = '#fff'; x.fillRect(0, 0, bw, bh);
+    x.imageSmoothingQuality = 'high';
+    x.drawImage(p.img, 0, 0, bw, bh);
+    const bmp = c.transferToImageBitmap();
+    c.width = 1; c.height = 1;
+    const held = nowMs() - t1;
+    this.lastDraw = nowMs();
+    if(j.zoom === 1) this.hold = Math.min(400, this.hold * 0.7 + held * 0.3);
+    if(live && V.pdf && V.pdf.__rk === j.key) this.keep(d, p);
+    const r = await this.check(bmp, j.jpeg, live && !j.full);
+    if(r.blank && !d.empty.has(j.n)){
+      releaseSource(r.src);
+      const e = new Error('page ' + j.n + ' came out empty'); e.name = 'EmptyPage'; throw e;
+    }
+    return {src:r.src, fit, w, h, blob:r.blob, later:r.later, ms:nowMs() - t0, held, way:'apple'};
+  },
+  check(bmp, jpeg, early){
+    if(!this.checker){
+      const url = URL.createObjectURL(new Blob([CHECKER_SRC], {type:'text/javascript'}));
+      const w = this.checker = new Worker(url);
+      w.onmessage = ev => {
+        const m = ev.data, c = this.checks.get(m.id);
+        if(!c){ if(m.bmp) m.bmp.close(); return; }
+        if(m.late){ this.checks.delete(m.id); c.late(m.blob); return; }
+        if(!c.early) this.checks.delete(m.id);
+        c.res(m);
+      };
+      w.onerror = () => { this.checker = null; w.terminate(); for(const c of this.checks.values()){ c.res({ok:false, msg:'the page check stopped'}); c.late(null); } this.checks.clear(); };
+    }
+    const id = ++this.seq, c = {early};
+    const later = new Promise(r => { c.late = r; });
+    const got = new Promise(r => { c.res = r; });
+    this.checks.set(id, c);
+    this.checker.postMessage({id, bmp, jpeg:!!jpeg, early:!!early, q:RASTER_Q}, [bmp]);
+    return within(8000, 'the page check never answered', got).then(m => {
+      if(!m.ok) throw new Error(m.msg);
+      return {src:m.bmp, blank:m.blank, blob:m.blob || null, later: early && jpeg ? later : null};
+    }).catch(err => { this.checks.delete(id); throw err; });
+  },
+  // three failures in a row and the session goes on without it
+  failed(err){ this.why = err.message; if(++this.fails >= 3) this.off = this.why; }
+};
+
+/* Which way a page gets drawn: Apple's, or the drawing threads'. */
+const Pages = {
+  mode:'apple',
+  apple(){ return this.mode === 'apple' && Apple.ok && !Apple.off; },
+  async count(key){
+    if(this.apple() && Apple.takes(key)) try{ return (await Apple.open(key)).count; }catch(err){}
+    return await PageRender.ensure(key) ? PageRender.counts.get(key) : 0;
+  },
+  // on the drawing threads, opening the score there first if that's still to be done
+  threads(key, n, zoom, sw, sh, jpeg, prio){
+    if(PageRender.opened.has(key)) return PageRender.draw(key, n, zoom, sw, sh, jpeg, prio);
+    let t = null, dead = false;
+    const task = { cancel(){ dead = true; if(t) t.cancel(); }, setPrio(p){ prio = p; if(t) t.setPrio(p); } };
+    task.promise = PageRender.ensure(key).then(ok => {
+      if(dead) throw calledOff();
+      if(!ok) throw new Error('the drawing threads couldn’t open this score');
+      t = PageRender.draw(key, n, zoom, sw, sh, jpeg, prio);
+      return t.promise;
+    });
+    return task;
+  },
+  draw(key, n, zoom, sw, sh, jpeg, prio = 0){
+    const d = Apple.docs.get(key);
+    if(!this.apple() || !Apple.takes(key) || d.bad.has(n)) return this.threads(key, n, zoom, sw, sh, jpeg, prio);
+    let t = Apple.draw(key, n, zoom, sw, sh, jpeg, prio), dead = false;
+    const task = { cancel(){ dead = true; t.cancel(); }, setPrio(p){ prio = p; t.setPrio(p); } };
+    task.promise = t.promise.then(r => { Apple.fails = 0; return r; }, async err => {
+      if(err && err.name === 'RenderingCancelledException') throw err;
+      if(err.name !== 'EmptyPage' && !d.failed) Apple.failed(err);
+      else Apple.why = err.message;
+      if(dead || !PageRender.has(key)) throw calledOff();
+      t = this.threads(key, n, zoom, sw, sh, jpeg, prio);
+      const r = await t.promise;
+      if(err.name === 'EmptyPage'){
+        if(noInk(r.src)) d.empty.add(n);          // it really is an empty page
+        else if(d.bad.add(n).size >= 3) d.failed = true;
+      }
+      return r;
+    });
+    return task;
+  }
+};
+function noInk(src){
+  const c = new OffscreenCanvas(160, 208), x = c.getContext('2d', {alpha:false});
+  x.fillStyle = '#fff'; x.fillRect(0, 0, 160, 208);
+  x.imageSmoothingQuality = 'high';
+  x.drawImage(src, 0, 0, 160, 208);
+  const a = x.getImageData(0, 0, 160, 208).data;
+  for(let i = 0; i < a.length; i += 4) if(a[i] <= 240) return false;
+  return true;
+}
+
+/* Draw a page at fit size (zoom 1) or zoomed, Apple's way or on the drawing
+   threads when the score is open there, otherwise with pdf.js here as before. Same contract
+   either way: {task, promise}, the promise giving {src, fit, w, h, blob}
+   and, when the page's JPEG is still being made, a promise of it as `later`. A
    failure on the thread falls back to the main-thread draw once. */
 function drawPage(pdf, n, zoom, sw = stageW, sh = stageH, jpeg = true, polite = null, prio = 0){
   const key = pdf && pdf.__rk;
   if(PageRender.has(key)){
-    const t = PageRender.draw(key, n, zoom, sw, sh, jpeg, prio);
+    const t = Pages.draw(key, n, zoom, sw, sh, jpeg, prio);
     let fallback = null;
     const task = { cancel(){ t.cancel(); if(fallback) fallback.cancel(); }, setPrio: t.setPrio };
     task.promise = t.promise.catch(err => {
@@ -4838,7 +5239,8 @@ function drawPageHere(pdf, n, zoom, sw, sh, polite){
 // Ties a drawing-thread copy to a pdf.js document, closed along with it.
 function attachThread(pdf, opened){
   if(!pdf || !opened) return;
-  if(opened.numPages !== pdf.numPages){ PageRender.close(opened.key); return; }
+  if(opened.numPages !== null && opened.numPages !== pdf.numPages){ PageRender.close(opened.key); return; }
+  const a = Apple.docs.get(opened.key); if(a) a.expect = pdf.numPages;
   pdf.__rk = opened.key;
   const destroy = pdf.destroy.bind(pdf);
   pdf.destroy = () => { PageRender.close(opened.key); pdf.__rk = null; return destroy(); };
@@ -13917,7 +14319,9 @@ const Prep = {
     if(!blob || this.hold) return !blob;
     // on the drawing thread when there is one: no main-thread pdf.js copy at all
     let pdf = null;
-    const opened = await PageRender.open(blob).catch(() => null);
+    let opened = await PageRender.open(blob).catch(() => null);
+    if(opened && opened.numPages === null) opened.numPages = await Pages.count(opened.key);
+    if(opened && !opened.numPages){ PageRender.close(opened.key); opened = null; }
     if(opened) pdf = { __rk:opened.key, numPages:opened.numPages,
                        cleanup(){ return Promise.resolve(); }, destroy(){ PageRender.close(opened.key); } };
     else pdf = await pdfDoc(new Uint8Array(await blob.arrayBuffer()));
@@ -14013,7 +14417,7 @@ let navDir = 0, navStreak = 0;     // which way, and how many quick turns in a r
 
 function threaded(pdf){ return !!(pdf && PageRender.has(pdf.__rk)); }
 // one drawing and one waiting per thread; beyond that, work only queues up
-function drawLimit(){ return threaded(V.pdf) ? PageRender.size * 2 : 1; }
+function drawLimit(){ return threaded(V.pdf) ? Math.max(1, PageRender.size) * 2 : 1; }
 // what each kind of draw is worth to the threads' queues
 const PRIO_LIVE = 3, PRIO_NEXT = 2, PRIO_NEAR = 1, PRIO_WARM = 0;
 function countJobs(kind){ let k = 0; for(const j of jobs.values()) if(j.kind === kind && !j.dead) k++; return k; }
@@ -14077,7 +14481,7 @@ function runBackground(){
   const wait = WARM_DELAY - (nowMs() - lastNav);
   if(wait > 0){ schedulePrefetch(wait); return; }
   if(handsBusy()){ schedulePrefetch(WARM_DELAY); return; }
-  const room = many ? PageRender.size - countJobs('draw') : 1;
+  const room = many ? Math.max(1, PageRender.size) - countJobs('draw') : 1;
   let started = 0;
   for(let k = 0; k < room; k++){
     const n = nextWarmPage(sk);
@@ -14113,6 +14517,10 @@ function startJob(n, sk, near, live){
         try{ r = await task.promise; }
         finally{ job.task = null; }
         e = {canvas:r.src, fit:r.fit, w:r.w, h:r.h, sk, blob:r.blob};
+        // shown at once; its JPEG is on the way and is saved when it lands
+        if(r.later) r.later.then(blob => {
+          if(blob) Raster.save(id, n, {canvas:{width:1, close(){}}, fit:r.fit, w:r.w, h:r.h, sk, blob});
+        });
       }
       // A draw that finished is worth keeping even if the job was called off;
       // only a different document or screen shape makes it useless.
@@ -22048,7 +22456,7 @@ async function boot(){
   }
   try{
     await setupPdfEngine();
-    await PageRender.init();
+    if(await PageRender.init()) Apple.probe();
     syncInkPanel();
     await loadLibrary();
     await ptRecover();
@@ -22072,6 +22480,13 @@ async function requestDurableStorage(){
 function registerServiceWorker(){
   if(!('serviceWorker' in navigator)) return;
   if(location.protocol !== 'https:' && location.hostname !== 'localhost') return;
+  /* A new version moves in while the old page is still up. If that happens just
+     after launch, before anything has been touched, start again on the new one. */
+  const t0 = nowMs(); let had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if(had && nowMs() - t0 < 10000 && Hands.last < t0 && !V.id) location.reload();
+    had = true;
+  });
   navigator.serviceWorker.register('sw.js').catch(err => console.warn('Offline caching unavailable:', err));
 }
 
